@@ -28,6 +28,7 @@ import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from typing import Any, BinaryIO
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -473,6 +474,51 @@ def _check_bittensor() -> None:
         sys.exit(1)
 
 
+# Networks this script may sign on. Mainnet ("finney") and arbitrary endpoints
+# are excluded on purpose: this is a testnet/localnet tool.
+_DEPLOY_NETWORKS = ("test", "local")
+
+
+def _deploy_network(args: argparse.Namespace) -> str:
+    """Return the chain to deploy to, refusing anything but testnet or localnet."""
+    network = getattr(args, "network", "test")
+    if network not in _DEPLOY_NETWORKS:
+        raise ValueError(
+            f"unsupported network {network!r}; this script only signs on "
+            f"{' or '.join(_DEPLOY_NETWORKS)}"
+        )
+    return network
+
+
+_TESTNET_ENDPOINT = "wss://test.finney.opentensor.ai:443"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _verify_chain_endpoint(subtensor: Any, network: str) -> None:
+    """Exit unless the SDK actually connected to the selected chain.
+
+    The SDK resolves ``local`` through ``BT_SUBTENSOR_CHAIN_ENDPOINT``, so a
+    leftover environment variable can point ``--network local`` at mainnet
+    while every message still says "local". Check the connected endpoint
+    before anything is signed and fail closed when it cannot be read.
+    """
+    endpoint = getattr(subtensor, "chain_endpoint", None)
+    if not isinstance(endpoint, str) or not endpoint:
+        problem = "the SDK did not report a chain endpoint"
+    elif network == "local":
+        if urlsplit(endpoint).hostname in _LOOPBACK_HOSTS:
+            return
+        problem = f"connected to {endpoint!r}, which is not a loopback address"
+    elif endpoint == _TESTNET_ENDPOINT:
+        return
+    else:
+        problem = f"connected to {endpoint!r}, expected {_TESTNET_ENDPOINT!r}"
+    print(f"ERROR: refusing to use network {network!r}: {problem}.")
+    if network == "local":
+        print("  Check BT_SUBTENSOR_CHAIN_ENDPOINT; it overrides the local endpoint.")
+    sys.exit(1)
+
+
 def _extrinsic_failure(result: object) -> str | None:
     """Return why an on-chain call failed, or None when it succeeded.
 
@@ -516,6 +562,7 @@ def _ensure_registered(
     wallet: Any,
     netuid: int,
     args: argparse.Namespace,
+    network: str,
 ) -> None:
     """Register the hotkey on the subnet only when it is not registered yet."""
     hotkey = wallet.hotkey.ss58_address
@@ -527,7 +574,7 @@ def _ensure_registered(
     if registered is True:
         print(f"  Hotkey already registered on netuid={netuid}; skipping registration.")
         return
-    _confirm_signing(args, f"register hotkey {hotkey} on testnet netuid={netuid} (spends TAO)")
+    _confirm_signing(args, f"register hotkey {hotkey} on network {network!r} netuid={netuid} (spends TAO)")
     try:
         failure = _extrinsic_failure(subtensor.register(wallet=wallet, netuid=netuid))
     except Exception as exc:
@@ -688,30 +735,36 @@ def cmd_local(args: argparse.Namespace) -> None:
 
 
 def cmd_register(args: argparse.Namespace) -> None:
-    """Register a new subnet on testnet."""
+    """Register a new subnet on testnet or a localnet."""
+    network = _deploy_network(args)
     _check_bittensor()
     import bittensor as bt
 
     wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
 
     try:
-        subtensor = bt.Subtensor(network="test")
+        subtensor = bt.Subtensor(network=network)
     except Exception as exc:
-        print(f"ERROR: Could not connect to Bittensor testnet: {exc}")
-        print("  Check: network connectivity, testnet RPC availability.")
+        print(f"ERROR: Could not connect to Bittensor network {network!r}: {exc}")
+        print("  Check: network connectivity, RPC availability.")
         sys.exit(1)
+    _verify_chain_endpoint(subtensor, network)
 
-    print(f"Registering subnet on testnet with wallet {wallet.name}...")
+    print(f"Registering subnet on network {network!r} with wallet {wallet.name}...")
     print(f"  Wallet coldkey: {wallet.coldkeypub.ss58_address}")
-    print("  Network: test")
-    _confirm_signing(args, f"register a new subnet on testnet with wallet {wallet.name} (spends TAO)")
+    print(f"  Network: {network}")
+    _confirm_signing(
+        args,
+        f"register a new subnet on network {network!r} with wallet {wallet.name} (spends TAO)",
+    )
 
     try:
         result = subtensor.register_subnet(wallet=wallet)
     except Exception as exc:
         print(f"ERROR: Subnet registration failed: {exc}")
         print("  Check: TAO balance (need ~1 TAO for registration), wallet configuration.")
-        print("  Testnet faucet: https://test.taostats.io/faucet")
+        if network == "test":
+            print("  Testnet faucet: https://test.taostats.io/faucet")
         sys.exit(1)
 
     failure = _extrinsic_failure(result)
@@ -739,7 +792,8 @@ def _trusted_validator_hotkeys(raw: object) -> set[str]:
 
 
 def cmd_miner(args: argparse.Namespace) -> None:
-    """Start a constitutional governance miner on testnet."""
+    """Start a constitutional governance miner on testnet or a localnet."""
+    network = _deploy_network(args)
     trusted_validators = _trusted_validator_hotkeys(getattr(args, "trusted_validators", ""))
     _check_bittensor()
     import asyncio
@@ -758,12 +812,13 @@ def cmd_miner(args: argparse.Namespace) -> None:
     wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
 
     try:
-        subtensor = bt.Subtensor(network="test")
+        subtensor = bt.Subtensor(network=network)
     except Exception as exc:
-        print(f"ERROR: Could not connect to Bittensor testnet: {exc}")
+        print(f"ERROR: Could not connect to Bittensor network {network!r}: {exc}")
         sys.exit(1)
+    _verify_chain_endpoint(subtensor, network)
 
-    print(f"Starting Constitutional Miner on testnet (netuid={args.netuid})...")
+    print(f"Starting Constitutional Miner on network {network!r} (netuid={args.netuid})...")
     print(f"  Constitution: {args.constitution}")
     print(f"  Wallet: {wallet.name} / {wallet.hotkey_str}")
 
@@ -808,7 +863,7 @@ def cmd_miner(args: argparse.Namespace) -> None:
     print(f"  Trusted validators: {len(trusted_validators)}")
 
     # Register on the metagraph (only if needed; registration spends TAO)
-    _ensure_registered(subtensor, wallet, args.netuid, args)
+    _ensure_registered(subtensor, wallet, args.netuid, args, network)
 
     # Set up axon with adapter layer handlers
     axon = bt.Axon(wallet=wallet, port=args.port)
@@ -843,7 +898,8 @@ def cmd_miner(args: argparse.Namespace) -> None:
 
 
 def cmd_validator(args: argparse.Namespace) -> None:
-    """Start a constitutional governance validator on testnet."""
+    """Start a constitutional governance validator on testnet or a localnet."""
+    network = _deploy_network(args)
     voter_keys = _load_authorized_voter_keys(getattr(args, "authorized_voters", ""))
     authority_keys = _load_authority_keys(getattr(args, "authority_keys", ""))
     if not os.path.exists(args.constitution):
@@ -870,18 +926,19 @@ def cmd_validator(args: argparse.Namespace) -> None:
     wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
 
     try:
-        subtensor = bt.Subtensor(network="test")
+        subtensor = bt.Subtensor(network=network)
     except Exception as exc:
-        print(f"ERROR: Could not connect to Bittensor testnet: {exc}")
+        print(f"ERROR: Could not connect to Bittensor network {network!r}: {exc}")
         sys.exit(1)
+    _verify_chain_endpoint(subtensor, network)
 
-    print(f"Starting Constitutional Validator on testnet (netuid={args.netuid})...")
+    print(f"Starting Constitutional Validator on network {network!r} (netuid={args.netuid})...")
     print(f"  Constitution: {args.constitution}")
 
     print(f"  Constitution hash: {validator.constitution_hash}")
 
     # Register on the metagraph (only if needed; registration spends TAO)
-    _ensure_registered(subtensor, wallet, args.netuid, args)
+    _ensure_registered(subtensor, wallet, args.netuid, args, network)
     metagraph = subtensor.metagraph(netuid=args.netuid)
     authorized_identities = frozenset(voter_keys)
     peer_routes = {
@@ -1032,6 +1089,12 @@ def main() -> None:
     reg.add_argument("--wallet-name", required=True)
     reg.add_argument("--wallet-hotkey", required=True)
     reg.add_argument(
+        "--network",
+        choices=_DEPLOY_NETWORKS,
+        default="test",
+        help="Chain to deploy to: public testnet or a localnet on a loopback address",
+    )
+    reg.add_argument(
         "--yes",
         action="store_true",
         help="Confirm paid on-chain actions without an interactive prompt",
@@ -1041,6 +1104,12 @@ def main() -> None:
     miner = subparsers.add_parser("miner", help="Start miner")
     miner.add_argument("--wallet-name", required=True)
     miner.add_argument("--wallet-hotkey", required=True)
+    miner.add_argument(
+        "--network",
+        choices=_DEPLOY_NETWORKS,
+        default="test",
+        help="Chain to deploy to: public testnet or a localnet on a loopback address",
+    )
     miner.add_argument(
         "--yes",
         action="store_true",
@@ -1064,6 +1133,12 @@ def main() -> None:
     val = subparsers.add_parser("validator", help="Start validator")
     val.add_argument("--wallet-name", required=True)
     val.add_argument("--wallet-hotkey", required=True)
+    val.add_argument(
+        "--network",
+        choices=_DEPLOY_NETWORKS,
+        default="test",
+        help="Chain to deploy to: public testnet or a localnet on a loopback address",
+    )
     val.add_argument(
         "--yes",
         action="store_true",

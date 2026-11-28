@@ -18,6 +18,12 @@ Paid on-chain actions (`register`, and first-time hotkey registration by `miner`
 a TTY and without `--yes` the script exits before signing. A hotkey that is already
 registered on the netuid is not registered again.
 
+All three subcommands take `--network test` (default) or `--network local` (a localnet on a
+loopback address, `ws://127.0.0.1:9944` unless `BT_SUBTENSOR_CHAIN_ENDPOINT` says otherwise).
+Mainnet and custom endpoints are rejected. Before signing, the script checks the endpoint the
+SDK actually connected to and exits if `local` is not loopback or `test` is not the public
+testnet endpoint.
+
 ```bash
 # Register a hotkey on the subnet
 uv run --no-sync python scripts/testnet_deploy.py register \
