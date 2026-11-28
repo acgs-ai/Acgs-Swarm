@@ -992,17 +992,15 @@ def test_c36_testnet_validator_discards_round_on_response_count_mismatch(monkeyp
     )
     monkeypatch.setattr(
         bt,
-        "wallet",
+        "Wallet",
         lambda **_k: SimpleNamespace(name="v", hotkey=validator_key, hotkey_str="v"),
-        raising=False,
     )
     monkeypatch.setattr(
         bt,
-        "subtensor",
+        "Subtensor",
         lambda **_k: SimpleNamespace(
-            register=lambda **_kw: None, metagraph=lambda **_kw: metagraph
+            is_hotkey_registered=lambda **_kw: True, metagraph=lambda **_kw: metagraph
         ),
-        raising=False,
     )
     monkeypatch.setattr(bt, "Dendrite", Dendrite)
     monkeypatch.setattr(time, "sleep", lambda _s: (_ for _ in ()).throw(KeyboardInterrupt))
@@ -1133,3 +1131,266 @@ async def test_c36_bt_real_axon_enforces_transport_authentication(tmp_path):
         assert not (isinstance(tampered_payload, dict) and tampered_payload.get("judgment"))
     finally:
         axon.stop()
+
+
+# ---------------------------------------------------------------------------
+# testnet_deploy: SDK surface, on-chain result checking, registration guard
+# ---------------------------------------------------------------------------
+
+
+def test_c36_testnet_deploy_only_uses_sdk_names_that_exist():
+    """The script must not call SDK names the installed bittensor lacks."""
+    import re
+    from pathlib import Path
+
+    bt = pytest.importorskip("bittensor")
+    source = (Path(__file__).parents[1] / "scripts" / "testnet_deploy.py").read_text(
+        encoding="utf-8"
+    )
+    used = set(re.findall(r"\bbt\.([A-Za-z_]+)\(", source))
+    assert {"Wallet", "Subtensor", "Axon", "Dendrite"} <= used
+    missing = sorted(name for name in used if not hasattr(bt, name))
+    assert missing == []
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (True, None),
+        (False, "the SDK reported failure"),
+        (SimpleNamespace(success=True, message="ok"), None),
+        (SimpleNamespace(success=False, message="insufficient balance"), "insufficient balance"),
+        (SimpleNamespace(success=False, message=""), "the SDK reported failure"),
+        ((True, ""), None),
+        ((False, "rate limited"), "rate limited"),
+        (None, "unrecognised result type NoneType"),
+        (7, "unrecognised result type int"),
+    ],
+)
+def test_c36_extrinsic_failure_reads_success_not_truthiness(result, expected):
+    assert _load_deploy()._extrinsic_failure(result) == expected
+
+
+def test_c36_extrinsic_failure_detects_failed_real_extrinsic_response():
+    pytest.importorskip("bittensor")
+    types = pytest.importorskip("bittensor.core.types")
+    response_type = getattr(types, "ExtrinsicResponse", None)
+    if response_type is None:
+        pytest.skip("installed bittensor predates ExtrinsicResponse")
+    deploy = _load_deploy()
+    assert deploy._extrinsic_failure(response_type(success=False, message="boom")) == "boom"
+    assert deploy._extrinsic_failure(response_type(success=True, message="ok")) is None
+
+
+def _c36_wallet():  # type: ignore[no-untyped-def]
+    return SimpleNamespace(
+        name="w",
+        hotkey=SimpleNamespace(ss58_address="hk"),
+        coldkeypub=SimpleNamespace(ss58_address="ck"),
+    )
+
+
+def test_c36_ensure_registered_skips_paid_registration_when_already_registered():
+    deploy = _load_deploy()
+    subtensor = SimpleNamespace(
+        is_hotkey_registered=lambda **_kw: True,
+        register=lambda **_kw: pytest.fail("must not pay to register twice"),
+    )
+    deploy._ensure_registered(subtensor, _c36_wallet(), 1, SimpleNamespace(yes=False))
+
+
+def test_c36_ensure_registered_exits_when_registration_fails(capsys):
+    deploy = _load_deploy()
+    queried: dict[str, object] = {}
+
+    def is_registered(**kwargs):  # type: ignore[no-untyped-def]
+        queried.update(kwargs)
+        return False
+
+    subtensor = SimpleNamespace(
+        is_hotkey_registered=is_registered,
+        register=lambda **_kw: SimpleNamespace(success=False, message="insufficient balance"),
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        deploy._ensure_registered(subtensor, _c36_wallet(), 7, SimpleNamespace(yes=True))
+    assert excinfo.value.code == 1
+    assert queried == {"hotkey_ss58": "hk", "netuid": 7}
+    out = capsys.readouterr().out
+    assert "insufficient balance" in out
+    assert "Registered on metagraph" not in out
+
+
+def test_c36_ensure_registered_requires_confirmation_before_signing(monkeypatch, capsys):
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    subtensor = SimpleNamespace(
+        is_hotkey_registered=lambda **_kw: False,
+        register=lambda **_kw: pytest.fail("must not sign without confirmation"),
+    )
+    with pytest.raises(SystemExit):
+        deploy._ensure_registered(subtensor, _c36_wallet(), 1, SimpleNamespace())
+    assert "--yes" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("answer", "proceeds"), [("yes", True), ("y", False), ("", False)])
+def test_c36_confirm_signing_needs_explicit_yes_on_a_tty(monkeypatch, answer, proceeds):
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda _prompt: answer)
+    if proceeds:
+        deploy._confirm_signing(SimpleNamespace(yes=False), "do a thing")
+    else:
+        with pytest.raises(SystemExit):
+            deploy._confirm_signing(SimpleNamespace(yes=False), "do a thing")
+
+
+def test_c36_cmd_register_reports_failed_subnet_registration(monkeypatch, capsys):
+    """A failed ExtrinsicResponse is truthy; the command must still exit non-zero."""
+    import argparse
+
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(bt, "Wallet", lambda **_kw: _c36_wallet())
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(
+            register_subnet=lambda **_k: SimpleNamespace(success=False, message="no funds")
+        ),
+    )
+    args = argparse.Namespace(wallet_name="w", wallet_hotkey="h", yes=True)
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.cmd_register(args)
+    assert excinfo.value.code == 1
+    out = capsys.readouterr().out
+    assert "no funds" in out
+    assert "registered successfully" not in out
+
+
+def test_c36_register_subcommand_wires_yes_flag_through_main(monkeypatch, capsys):
+    """--yes must reach the handler through the real argparse dispatcher."""
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    calls: list[str] = []
+    monkeypatch.setattr(bt, "Wallet", lambda **_kw: _c36_wallet())
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(register_subnet=lambda **_k: calls.append("signed") or True),
+    )
+    base = ["testnet_deploy.py", "register", "--wallet-name", "w", "--wallet-hotkey", "h"]
+    monkeypatch.setattr(deploy.sys, "argv", base)
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 1
+    assert "--yes" in capsys.readouterr().out
+    assert calls == []
+    monkeypatch.setattr(deploy.sys, "argv", [*base, "--yes"])
+    deploy.main()
+    assert calls == ["signed"]
+
+
+def _c36_miner_argv(tmp_path, *extra):  # type: ignore[no-untyped-def]
+    constitution = tmp_path / "constitution.yaml"
+    constitution.write_text("name: t\nrules: []\n", encoding="utf-8")
+    return [
+        "testnet_deploy.py",
+        "miner",
+        "--wallet-name",
+        "w",
+        "--wallet-hotkey",
+        "h",
+        "--constitution",
+        str(constitution),
+        "--netuid",
+        "1",
+        "--trusted-validators",
+        "validator-hk",
+        *extra,
+    ]
+
+
+def test_c36_miner_main_exits_before_signing_when_unregistered_and_unconfirmed(
+    monkeypatch, tmp_path, capsys
+):
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    key = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(
+        bt, "Wallet", lambda **_kw: SimpleNamespace(name="w", hotkey=key, hotkey_str="h")
+    )
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(
+            is_hotkey_registered=lambda **_k: False,
+            register=lambda **_k: pytest.fail("must not sign without confirmation"),
+            serve_axon=lambda **_k: pytest.fail("must not publish an unregistered axon"),
+        ),
+    )
+    monkeypatch.setattr(bt, "Axon", lambda **_kw: pytest.fail("must not build an axon"))
+    monkeypatch.setattr(deploy.sys, "argv", _c36_miner_argv(tmp_path))
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 1
+    assert "--yes" in capsys.readouterr().out
+
+
+def test_c36_miner_main_exits_when_axon_publication_fails(monkeypatch, tmp_path, capsys):
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    key = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+    started: list[str] = []
+
+    class Axon:
+        async def default_verify(self, _synapse):  # type: ignore[no-untyped-def]
+            return None
+
+        def attach(self, **_handlers):  # type: ignore[no-untyped-def]
+            return None
+
+        def start(self):  # type: ignore[no-untyped-def]
+            started.append("start")
+
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(
+        bt, "Wallet", lambda **_kw: SimpleNamespace(name="w", hotkey=key, hotkey_str="h")
+    )
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(
+            is_hotkey_registered=lambda **_k: True,
+            serve_axon=lambda **_k: SimpleNamespace(success=False, message="rate limited"),
+        ),
+    )
+    monkeypatch.setattr(bt, "Axon", lambda **_kw: Axon())
+    monkeypatch.setattr(deploy.sys, "argv", _c36_miner_argv(tmp_path, "--yes"))
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 1
+    out = capsys.readouterr().out
+    assert "rate limited" in out
+    assert "Axon serving" not in out
+    assert started == []
+
+
+def test_c36_ensure_registered_exits_cleanly_when_status_lookup_fails(capsys):
+    deploy = _load_deploy()
+
+    def boom(**_kw):  # type: ignore[no-untyped-def]
+        raise ConnectionError("rpc down")
+
+    subtensor = SimpleNamespace(
+        is_hotkey_registered=boom,
+        register=lambda **_kw: pytest.fail("must not sign when status is unknown"),
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        deploy._ensure_registered(subtensor, _c36_wallet(), 1, SimpleNamespace(yes=True))
+    assert excinfo.value.code == 1
+    assert "rpc down" in capsys.readouterr().out
