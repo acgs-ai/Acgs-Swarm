@@ -2616,7 +2616,8 @@ def test_c14_validator_command_dispatches_only_body_signed_target_response(
             sync=lambda: None,
         )
         subtensor = SimpleNamespace(
-            is_hotkey_registered=lambda **_kwargs: True,
+        chain_endpoint="wss://test.finney.opentensor.ai:443",
+        is_hotkey_registered=lambda **_kwargs: True,
             metagraph=lambda **_kwargs: metagraph,
         )
 
@@ -2757,6 +2758,7 @@ def test_c14_testnet_miner_uses_wallet_address_as_signed_producer(
             return None
 
     subtensor = SimpleNamespace(
+        chain_endpoint="wss://test.finney.opentensor.ai:443",
         is_hotkey_registered=lambda **_kwargs: True,
         serve_axon=lambda **_kwargs: True,
     )
