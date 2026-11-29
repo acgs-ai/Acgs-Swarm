@@ -13,6 +13,11 @@ uv sync --no-sources --extra bittensor
 ```
 
 ## Commands
+Paid on-chain actions (`register`, and first-time hotkey registration by `miner` /
+`validator`) prompt for a typed `yes`. Pass `--yes` to confirm non-interactively; without
+a TTY and without `--yes` the script exits before signing. A hotkey that is already
+registered on the netuid is not registered again.
+
 ```bash
 # Register a hotkey on the subnet
 uv run --no-sync python scripts/testnet_deploy.py register \

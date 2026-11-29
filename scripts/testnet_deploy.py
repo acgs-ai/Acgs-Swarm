@@ -27,7 +27,7 @@ import os
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -473,6 +473,71 @@ def _check_bittensor() -> None:
         sys.exit(1)
 
 
+def _extrinsic_failure(result: object) -> str | None:
+    """Return why an on-chain call failed, or None when it succeeded.
+
+    bittensor 10 returns an ``ExtrinsicResponse`` that is truthy even when
+    ``success`` is False and does not raise by default; older SDKs return a
+    bool or a ``(success, message)`` tuple. Unrecognised shapes fail closed.
+    """
+    if isinstance(result, bool):
+        return None if result else "the SDK reported failure"
+    success = getattr(result, "success", None)
+    if isinstance(success, bool):
+        if success:
+            return None
+        return str(getattr(result, "message", "") or "the SDK reported failure")
+    if isinstance(result, tuple) and result and isinstance(result[0], bool):
+        if result[0]:
+            return None
+        return str(result[1]) if len(result) > 1 and result[1] else "the SDK reported failure"
+    return f"unrecognised result type {type(result).__name__}"
+
+
+def _confirm_signing(args: argparse.Namespace, action: str) -> None:
+    """Require operator confirmation before signing a paid on-chain action."""
+    if getattr(args, "yes", False) is True:
+        return
+    if not sys.stdin.isatty():
+        print(f"ERROR: refusing to {action} without confirmation.")
+        print("  Re-run with --yes to confirm non-interactively.")
+        sys.exit(1)
+    try:
+        answer = input(f"  About to {action}. Type 'yes' to continue: ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() != "yes":
+        print("Aborted.")
+        sys.exit(1)
+
+
+def _ensure_registered(
+    subtensor: Any,
+    wallet: Any,
+    netuid: int,
+    args: argparse.Namespace,
+) -> None:
+    """Register the hotkey on the subnet only when it is not registered yet."""
+    hotkey = wallet.hotkey.ss58_address
+    try:
+        registered = subtensor.is_hotkey_registered(hotkey_ss58=hotkey, netuid=netuid)
+    except Exception as exc:
+        print(f"ERROR: Could not read registration status on netuid={netuid}: {exc}")
+        sys.exit(1)
+    if registered is True:
+        print(f"  Hotkey already registered on netuid={netuid}; skipping registration.")
+        return
+    _confirm_signing(args, f"register hotkey {hotkey} on testnet netuid={netuid} (spends TAO)")
+    try:
+        failure = _extrinsic_failure(subtensor.register(wallet=wallet, netuid=netuid))
+    except Exception as exc:
+        failure = str(exc)
+    if failure is not None:
+        print(f"ERROR: Metagraph registration failed: {failure}")
+        sys.exit(1)
+    print(f"  Registered on metagraph (netuid={netuid})")
+
+
 def cmd_local(args: argparse.Namespace) -> None:
     """Run a fully local no-network testnet simulation."""
     braintrust = getattr(args, "_braintrust", None)
@@ -627,10 +692,10 @@ def cmd_register(args: argparse.Namespace) -> None:
     _check_bittensor()
     import bittensor as bt
 
-    wallet = bt.wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
+    wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
 
     try:
-        subtensor = bt.subtensor(network="test")
+        subtensor = bt.Subtensor(network="test")
     except Exception as exc:
         print(f"ERROR: Could not connect to Bittensor testnet: {exc}")
         print("  Check: network connectivity, testnet RPC availability.")
@@ -639,6 +704,7 @@ def cmd_register(args: argparse.Namespace) -> None:
     print(f"Registering subnet on testnet with wallet {wallet.name}...")
     print(f"  Wallet coldkey: {wallet.coldkeypub.ss58_address}")
     print("  Network: test")
+    _confirm_signing(args, f"register a new subnet on testnet with wallet {wallet.name} (spends TAO)")
 
     try:
         result = subtensor.register_subnet(wallet=wallet)
@@ -648,17 +714,14 @@ def cmd_register(args: argparse.Namespace) -> None:
         print("  Testnet faucet: https://test.taostats.io/faucet")
         sys.exit(1)
 
-    if not result:
-        print("ERROR: Subnet registration returned failure.")
+    failure = _extrinsic_failure(result)
+    if failure is not None:
+        print(f"ERROR: Subnet registration failed: {failure}")
         sys.exit(1)
 
-    if isinstance(result, int):
-        print(f"  Subnet registered. netuid={result}")
-        print(f"  Use --netuid {result} with the miner/validator commands.")
-    else:
-        print("  Subnet registered successfully.")
-        print("  Check the Bittensor dashboard for your assigned netuid,")
-        print("  then use --netuid <id> with the miner/validator commands.")
+    print("  Subnet registered successfully.")
+    print("  Check the Bittensor dashboard for your assigned netuid,")
+    print("  then use --netuid <id> with the miner/validator commands.")
 
 
 def _trusted_validator_hotkeys(raw: object) -> set[str]:
@@ -692,10 +755,10 @@ def cmd_miner(args: argparse.Namespace) -> None:
         print("  Create a constitution.yaml or use the sample in examples/constitution.yaml")
         sys.exit(1)
 
-    wallet = bt.wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
+    wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
 
     try:
-        subtensor = bt.subtensor(network="test")
+        subtensor = bt.Subtensor(network="test")
     except Exception as exc:
         print(f"ERROR: Could not connect to Bittensor testnet: {exc}")
         sys.exit(1)
@@ -744,16 +807,23 @@ def cmd_miner(args: argparse.Namespace) -> None:
     print(f"  Domains: {config.domains}")
     print(f"  Trusted validators: {len(trusted_validators)}")
 
-    # Register on the metagraph
-    subtensor.register(wallet=wallet, netuid=args.netuid)
-    print(f"  Registered on metagraph (netuid={args.netuid})")
+    # Register on the metagraph (only if needed; registration spends TAO)
+    _ensure_registered(subtensor, wallet, args.netuid, args)
 
     # Set up axon with adapter layer handlers
-    axon = bt.axon(wallet=wallet, port=args.port)
+    axon = bt.Axon(wallet=wallet, port=args.port)
     # attach_to composes bittensor's default_verify (dendrite signature, nonce,
     # body-hash binding) in front of the local checks; never attach directly.
     server.attach_to(axon)
-    axon.serve(netuid=args.netuid, subtensor=subtensor)
+    # Axon.serve() discards the serve_axon result; call it directly so a
+    # rejected extrinsic is not reported as a serving miner.
+    try:
+        serve_failure = _extrinsic_failure(subtensor.serve_axon(netuid=args.netuid, axon=axon))
+    except Exception as exc:
+        serve_failure = str(exc)
+    if serve_failure is not None:
+        print(f"ERROR: Could not publish the axon on netuid={args.netuid}: {serve_failure}")
+        sys.exit(1)
     axon.start()
 
     print(f"  Axon serving on port {args.port}")
@@ -797,10 +867,10 @@ def cmd_validator(args: argparse.Namespace) -> None:
         deliberation_to_bt,
     )
 
-    wallet = bt.wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
+    wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
 
     try:
-        subtensor = bt.subtensor(network="test")
+        subtensor = bt.Subtensor(network="test")
     except Exception as exc:
         print(f"ERROR: Could not connect to Bittensor testnet: {exc}")
         sys.exit(1)
@@ -810,8 +880,8 @@ def cmd_validator(args: argparse.Namespace) -> None:
 
     print(f"  Constitution hash: {validator.constitution_hash}")
 
-    # Register on the metagraph
-    subtensor.register(wallet=wallet, netuid=args.netuid)
+    # Register on the metagraph (only if needed; registration spends TAO)
+    _ensure_registered(subtensor, wallet, args.netuid, args)
     metagraph = subtensor.metagraph(netuid=args.netuid)
     authorized_identities = frozenset(voter_keys)
     peer_routes = {
@@ -908,13 +978,18 @@ def cmd_validator(args: argparse.Namespace) -> None:
                     [metagraph.hotkeys[uid] for uid in uids],
                 )
                 try:
-                    subtensor.set_weights(
-                        wallet=wallet,
-                        netuid=args.netuid,
-                        uids=uids,
-                        weights=weight_values,
+                    weights_failure = _extrinsic_failure(
+                        subtensor.set_weights(
+                            wallet=wallet,
+                            netuid=args.netuid,
+                            uids=uids,
+                            weights=weight_values,
+                        )
                     )
-                    print(f"  Set weights for {len(weights)} miners")
+                    if weights_failure is None:
+                        print(f"  Set weights for {len(weights)} miners")
+                    else:
+                        print(f"  WARNING: set_weights failed: {weights_failure}")
                 except Exception as _exc:
                     print(f"  WARNING: set_weights failed: {_exc}")
 
@@ -956,11 +1031,21 @@ def main() -> None:
     reg = subparsers.add_parser("register", help="Register subnet on testnet")
     reg.add_argument("--wallet-name", required=True)
     reg.add_argument("--wallet-hotkey", required=True)
+    reg.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm paid on-chain actions without an interactive prompt",
+    )
 
     # Miner
     miner = subparsers.add_parser("miner", help="Start miner")
     miner.add_argument("--wallet-name", required=True)
     miner.add_argument("--wallet-hotkey", required=True)
+    miner.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm paid on-chain actions without an interactive prompt",
+    )
     miner.add_argument("--constitution", required=True, help="Path to constitution YAML")
     miner.add_argument("--netuid", type=int, required=True)
     miner.add_argument("--port", type=int, default=8091)
@@ -979,6 +1064,11 @@ def main() -> None:
     val = subparsers.add_parser("validator", help="Start validator")
     val.add_argument("--wallet-name", required=True)
     val.add_argument("--wallet-hotkey", required=True)
+    val.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm paid on-chain actions without an interactive prompt",
+    )
     val.add_argument("--constitution", required=True, help="Path to constitution YAML")
     val.add_argument(
         "--authorized-voters",
