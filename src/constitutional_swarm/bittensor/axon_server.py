@@ -38,6 +38,7 @@ from constitutional_swarm.bittensor.synapse_adapter import (
     GovernanceDeliberation,
     bt_to_deliberation,
     judgment_to_bt,
+    sign_axon_response,
     sign_judgment_response,
 )
 from constitutional_swarm.mesh.vote_envelope import normalize_voter_id
@@ -85,6 +86,9 @@ class MinerAxonServer:
         self._trusted_validator_hotkeys = set(trusted_validator_hotkeys or set())
         self._allow_unauthenticated = allow_unauthenticated
         self._response_signing_key = response_signing_key
+        # Set by ``attach_to``; responses served through a bittensor axon carry
+        # a signed routing tuple bound to this UUID.
+        self._axon_uuid: str | None = None
 
     @property
     def miner(self) -> ConstitutionalMiner:
@@ -116,6 +120,10 @@ class MinerAxonServer:
             synapse.response_timestamp = time.time()
             if self._response_signing_key is not None:
                 sign_judgment_response(synapse, self._response_signing_key)
+                if self._axon_uuid is not None:
+                    sign_axon_response(
+                        synapse, self._response_signing_key, axon_uuid=self._axon_uuid
+                    )
         except ConstitutionMismatchError as exc:
             synapse.error_message = f"Constitution mismatch: {exc}"
         except DNAPreCheckFailedError as exc:
@@ -192,6 +200,8 @@ class MinerAxonServer:
         default_verify = getattr(axon, "default_verify", None)
         if not callable(default_verify):
             raise ValueError("axon does not expose default_verify; refusing to attach")
+        axon_uuid = getattr(axon, "uuid", None)
+        self._axon_uuid = axon_uuid if isinstance(axon_uuid, str) and axon_uuid else None
 
         async def forward_fn(synapse: GovernanceDeliberation) -> GovernanceDeliberation:
             return await self.forward(synapse)

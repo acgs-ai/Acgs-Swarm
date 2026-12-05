@@ -1135,6 +1135,151 @@ async def test_c36_bt_real_axon_enforces_transport_authentication(tmp_path):
         axon.stop()
 
 
+@pytest.mark.asyncio
+async def test_c36_bt_real_dendrite_client_admits_signed_axon_response(tmp_path, monkeypatch):
+    """A real dendrite -> axon round trip must pass ``authenticate_response``.
+
+    bittensor's ``AxonMiddleware.preprocess`` signs the axon routing tuple on a
+    header-only synapse that never reaches a 200 OK reply, so the miner must
+    sign it on the response itself. Without that, ``ValidatorDendriteClient``
+    drops every honest network judgment. Tampered routing tuples and a
+    different expected axon hotkey must still be rejected.
+    """
+    bt = pytest.importorskip("bittensor")
+    import asyncio
+    import socket
+
+    import bittensor.core.dendrite as bt_dendrite
+    import bittensor.utils.networking as bt_networking
+
+    from constitutional_swarm.bittensor.axon_server import MinerAxonServer
+    from constitutional_swarm.bittensor.dendrite_client import ValidatorDendriteClient
+    from constitutional_swarm.bittensor.miner import ConstitutionalMiner
+    from constitutional_swarm.bittensor.protocol import MinerConfig
+    from constitutional_swarm.bittensor.synapse_adapter import authenticate_response
+    from constitutional_swarm.mesh.vote_envelope import normalize_voter_id
+
+    # Dendrite construction resolves an external IP over the network.
+    monkeypatch.setattr(bt_networking, "get_external_ip", lambda: "127.0.0.1")
+    for module in (bt_dendrite, getattr(bt_dendrite, "net", None)):
+        if module is not None and hasattr(module, "get_external_ip"):
+            monkeypatch.setattr(module, "get_external_ip", lambda: "127.0.0.1")
+
+    def make_wallet(name: str):  # type: ignore[no-untyped-def]
+        wallet = bt.Wallet(name=name, hotkey=name, path=str(tmp_path / "wallets"))
+        wallet.create_new_coldkey(overwrite=True, use_password=False, suppress=True)
+        wallet.create_new_hotkey(overwrite=True, use_password=False, suppress=True)
+        return wallet
+
+    miner_wallet = make_wallet("c36miner")
+    validator_wallet = make_wallet("c36validator")
+    impostor = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+
+    async def deliberate(_task, _context, _metadata):  # type: ignore[no-untyped-def]
+        return "approve", "bounded and compliant"
+
+    constitution_path = _constitution_file(tmp_path)
+    miner = ConstitutionalMiner(
+        MinerConfig(
+            constitution_path=constitution_path,
+            agent_id=miner_wallet.hotkey.ss58_address,
+        ),
+        deliberation_handler=deliberate,
+    )
+    server = MinerAxonServer(
+        miner,
+        trusted_validator_hotkeys={validator_wallet.hotkey.ss58_address},
+        response_signing_key=miner_wallet.hotkey,
+    )
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    axon = bt.Axon(wallet=miner_wallet, ip="127.0.0.1", external_ip="127.0.0.1", port=port)
+    server.attach_to(axon)
+    axon.start()
+
+    def target(hotkey: str):  # type: ignore[no-untyped-def]
+        return bt.AxonInfo(
+            version=1,
+            ip="127.0.0.1",
+            port=port,
+            ip_type=4,
+            hotkey=hotkey,
+            coldkey=miner_wallet.coldkeypub.ss58_address,
+        )
+
+    def case(task_id: str) -> DeliberationSynapse:
+        return DeliberationSynapse(
+            task_id=task_id,
+            task_dag_json='{"goal":"original case"}',
+            constitution_hash=miner.constitution_hash,
+            domain="governance",
+            required_capabilities=("judgment",),
+            deadline_seconds=60,
+            escalation_type="context_sensitivity",
+            impact_score=0.5,
+            impact_vector={"safety": 0.5},
+            context="original case text",
+            timestamp=1_700_000_000.0,
+        )
+
+    async def query(axon_info, task_id: str):  # type: ignore[no-untyped-def]
+        client = ValidatorDendriteClient(
+            constitution_path,
+            wallet=validator_wallet,
+            metagraph=SimpleNamespace(axons=[axon_info]),
+        )
+        try:
+            return await client.query_miners(case(task_id), timeout=10.0)
+        finally:
+            await client._dendrite.aclose_session()  # type: ignore[union-attr]
+
+    try:
+        for _ in range(100):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                    break
+            except OSError:
+                await asyncio.sleep(0.05)
+
+        judgments = await query(target(miner_wallet.hotkey.ss58_address), "c36-honest")
+        assert len(judgments) == 1
+        assert judgments[0].judgment == "approve"
+        assert judgments[0].miner_uid == normalize_voter_id(miner_wallet.hotkey.ss58_address)
+
+        # The routing signature on a real 200 reply stays strict: any change to
+        # the signed tuple, or a different expected axon, is rejected.
+        dispatched = _dispatched(miner.constitution_hash)
+        dendrite = bt.Dendrite(wallet=validator_wallet)
+        try:
+            (wire,) = await dendrite(
+                axons=[target(miner_wallet.hotkey.ss58_address)],
+                synapse=dispatched,
+                timeout=10.0,
+            )
+        finally:
+            await dendrite.aclose_session()
+        assert wire.axon.status_code == 200
+        expected = {
+            "dispatched": dispatched,
+            "expected_axon_hotkey": miner_wallet.hotkey.ss58_address,
+            "expected_dendrite_hotkey": validator_wallet.hotkey.ss58_address,
+        }
+        assert authenticate_response(wire, **expected).judgment == "approve"
+        for field, value in (("uuid", "c36-other-uuid"), ("nonce", wire.axon.nonce + 1)):
+            tampered = wire.model_copy(deep=True)
+            setattr(tampered.axon, field, value)
+            with pytest.raises(ValueError, match="response axon signature is invalid"):
+                authenticate_response(tampered, **expected)
+        with pytest.raises(ValueError, match="does not match request target"):
+            authenticate_response(
+                wire, **{**expected, "expected_axon_hotkey": impostor.ss58_address}
+            )
+    finally:
+        axon.stop()
+
+
 # ---------------------------------------------------------------------------
 # testnet_deploy: SDK surface, on-chain result checking, registration guard
 # ---------------------------------------------------------------------------

@@ -223,6 +223,35 @@ def sign_judgment_response(bt_syn: GovernanceDeliberation, signing_key: Any) -> 
     ).hex()
 
 
+def sign_axon_response(bt_syn: GovernanceDeliberation, signing_key: Any, *, axon_uuid: str) -> None:
+    """Sign the axon routing tuple on a completed response.
+
+    bittensor's ``AxonMiddleware.preprocess`` signs ``axon.{nonce, uuid,
+    signature}`` on the header-only synapse it builds for verification, but a
+    200 OK reply is serialized from the synapse the forward handler returns,
+    so that signature never reaches the dendrite. Signing the same
+    ``nonce.dendrite.axon.uuid`` tuple here lets
+    :func:`verify_axon_response_signature` authenticate the reply.
+    """
+    signer_hotkey = getattr(signing_key, "ss58_address", None)
+    if not isinstance(signer_hotkey, str) or not signer_hotkey:
+        raise ValueError("response signing key must expose an SS58 address")
+    if not isinstance(axon_uuid, str) or not axon_uuid:
+        raise ValueError("axon UUID is required to sign the response")
+    axon = getattr(bt_syn, "axon", None)
+    dendrite_hotkey = getattr(getattr(bt_syn, "dendrite", None), "hotkey", None)
+    if axon is None:
+        raise ValueError("response has no axon terminal to sign")
+    if not isinstance(dendrite_hotkey, str) or not dendrite_hotkey:
+        raise ValueError("response is missing the dendrite hotkey")
+    nonce = time.time_ns()
+    message = f"{nonce}.{dendrite_hotkey}.{signer_hotkey}.{axon_uuid}"
+    axon.hotkey = signer_hotkey
+    axon.nonce = nonce
+    axon.uuid = axon_uuid
+    axon.signature = "0x" + signing_key.sign(message.encode("utf-8")).hex()
+
+
 def verify_judgment_response_signature(
     bt_syn: GovernanceDeliberation,
     *,
@@ -260,11 +289,12 @@ def verify_axon_response_signature(
     expected_axon_hotkey: str,
     expected_dendrite_hotkey: str,
 ) -> None:
-    """Verify the SDK's axon response-authentication tuple.
+    """Verify the axon response-authentication tuple.
 
-    Bittensor 10.2 signs response routing metadata only. This authenticates the
-    selected axon key but does not provide payload-integrity evidence; payload
-    integrity comes from :func:`verify_judgment_response_signature`.
+    The tuple covers response routing metadata only (``nonce.dendrite.axon.uuid``,
+    signed by :func:`sign_axon_response`). This authenticates the selected axon
+    key but does not provide payload-integrity evidence; payload integrity
+    comes from :func:`verify_judgment_response_signature`.
     """
     axon = getattr(response, "axon", None)
     dendrite = getattr(response, "dendrite", None)
