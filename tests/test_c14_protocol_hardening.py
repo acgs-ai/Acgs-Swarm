@@ -2616,7 +2616,8 @@ def test_c14_validator_command_dispatches_only_body_signed_target_response(
             sync=lambda: None,
         )
         subtensor = SimpleNamespace(
-            register=lambda **_kwargs: None,
+        chain_endpoint="wss://test.finney.opentensor.ai:443",
+        is_hotkey_registered=lambda **_kwargs: True,
             metagraph=lambda **_kwargs: metagraph,
         )
 
@@ -2653,15 +2654,14 @@ def test_c14_validator_command_dispatches_only_body_signed_target_response(
         )
         monkeypatch.setattr(
             bt,
-            "wallet",
+            "Wallet",
             lambda **_kwargs: SimpleNamespace(
                 name="validator",
                 hotkey=dendrite_key,
                 hotkey_str=dendrite_key.ss58_address,
             ),
-            raising=False,
         )
-        monkeypatch.setattr(bt, "subtensor", lambda **_kwargs: subtensor, raising=False)
+        monkeypatch.setattr(bt, "Subtensor", lambda **_kwargs: subtensor)
         monkeypatch.setattr(bt, "Dendrite", Dendrite)
         monkeypatch.setattr(time, "sleep", lambda _seconds: (_ for _ in ()).throw(KeyboardInterrupt))
 
@@ -2757,11 +2757,15 @@ def test_c14_testnet_miner_uses_wallet_address_as_signed_producer(
         def stop(self):
             return None
 
-    subtensor = SimpleNamespace(register=lambda **_kwargs: None)
+    subtensor = SimpleNamespace(
+        chain_endpoint="wss://test.finney.opentensor.ai:443",
+        is_hotkey_registered=lambda **_kwargs: True,
+        serve_axon=lambda **_kwargs: True,
+    )
     monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
-    monkeypatch.setattr(bt, "wallet", lambda **_kwargs: wallet, raising=False)
-    monkeypatch.setattr(bt, "subtensor", lambda **_kwargs: subtensor, raising=False)
-    monkeypatch.setattr(bt, "axon", lambda **_kwargs: Axon(), raising=False)
+    monkeypatch.setattr(bt, "Wallet", lambda **_kwargs: wallet)
+    monkeypatch.setattr(bt, "Subtensor", lambda **_kwargs: subtensor)
+    monkeypatch.setattr(bt, "Axon", lambda **_kwargs: Axon())
     monkeypatch.setattr(bt, "logging", SimpleNamespace(info=lambda *_args: None))
     original_new_event_loop = asyncio.new_event_loop
 

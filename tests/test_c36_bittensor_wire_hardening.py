@@ -992,17 +992,17 @@ def test_c36_testnet_validator_discards_round_on_response_count_mismatch(monkeyp
     )
     monkeypatch.setattr(
         bt,
-        "wallet",
+        "Wallet",
         lambda **_k: SimpleNamespace(name="v", hotkey=validator_key, hotkey_str="v"),
-        raising=False,
     )
     monkeypatch.setattr(
         bt,
-        "subtensor",
+        "Subtensor",
         lambda **_k: SimpleNamespace(
-            register=lambda **_kw: None, metagraph=lambda **_kw: metagraph
+            chain_endpoint=_C36_ENDPOINTS["test"],
+            is_hotkey_registered=lambda **_kw: True,
+            metagraph=lambda **_kw: metagraph,
         ),
-        raising=False,
     )
     monkeypatch.setattr(bt, "Dendrite", Dendrite)
     monkeypatch.setattr(time, "sleep", lambda _s: (_ for _ in ()).throw(KeyboardInterrupt))
@@ -1133,3 +1133,525 @@ async def test_c36_bt_real_axon_enforces_transport_authentication(tmp_path):
         assert not (isinstance(tampered_payload, dict) and tampered_payload.get("judgment"))
     finally:
         axon.stop()
+
+
+# ---------------------------------------------------------------------------
+# testnet_deploy: SDK surface, on-chain result checking, registration guard
+# ---------------------------------------------------------------------------
+
+
+def test_c36_testnet_deploy_only_uses_sdk_names_that_exist():
+    """The script must not call SDK names the installed bittensor lacks."""
+    import re
+    from pathlib import Path
+
+    bt = pytest.importorskip("bittensor")
+    source = (Path(__file__).parents[1] / "scripts" / "testnet_deploy.py").read_text(
+        encoding="utf-8"
+    )
+    used = set(re.findall(r"\bbt\.([A-Za-z_]+)\(", source))
+    assert {"Wallet", "Subtensor", "Axon", "Dendrite"} <= used
+    missing = sorted(name for name in used if not hasattr(bt, name))
+    assert missing == []
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (True, None),
+        (False, "the SDK reported failure"),
+        (SimpleNamespace(success=True, message="ok"), None),
+        (SimpleNamespace(success=False, message="insufficient balance"), "insufficient balance"),
+        (SimpleNamespace(success=False, message=""), "the SDK reported failure"),
+        ((True, ""), None),
+        ((False, "rate limited"), "rate limited"),
+        (None, "unrecognised result type NoneType"),
+        (7, "unrecognised result type int"),
+    ],
+)
+def test_c36_extrinsic_failure_reads_success_not_truthiness(result, expected):
+    assert _load_deploy()._extrinsic_failure(result) == expected
+
+
+def test_c36_extrinsic_failure_detects_failed_real_extrinsic_response():
+    pytest.importorskip("bittensor")
+    types = pytest.importorskip("bittensor.core.types")
+    response_type = getattr(types, "ExtrinsicResponse", None)
+    if response_type is None:
+        pytest.skip("installed bittensor predates ExtrinsicResponse")
+    deploy = _load_deploy()
+    assert deploy._extrinsic_failure(response_type(success=False, message="boom")) == "boom"
+    assert deploy._extrinsic_failure(response_type(success=True, message="ok")) is None
+
+
+_C36_ENDPOINTS = {
+    "test": "wss://test.finney.opentensor.ai:443",
+    "local": "ws://127.0.0.1:9944",
+}
+_C36_MAINNET = "wss://entrypoint-finney.opentensor.ai:443"
+
+
+def _c36_wallet():  # type: ignore[no-untyped-def]
+    return SimpleNamespace(
+        name="w",
+        hotkey=SimpleNamespace(ss58_address="hk"),
+        coldkeypub=SimpleNamespace(ss58_address="ck"),
+    )
+
+
+def test_c36_ensure_registered_skips_paid_registration_when_already_registered():
+    deploy = _load_deploy()
+    subtensor = SimpleNamespace(
+        chain_endpoint=_C36_ENDPOINTS["test"],
+        is_hotkey_registered=lambda **_kw: True,
+        register=lambda **_kw: pytest.fail("must not pay to register twice"),
+    )
+    deploy._ensure_registered(subtensor, _c36_wallet(), 1, SimpleNamespace(yes=False), "test")
+
+
+def test_c36_ensure_registered_exits_when_registration_fails(capsys):
+    deploy = _load_deploy()
+    queried: dict[str, object] = {}
+
+    def is_registered(**kwargs):  # type: ignore[no-untyped-def]
+        queried.update(kwargs)
+        return False
+
+    subtensor = SimpleNamespace(
+        chain_endpoint=_C36_ENDPOINTS["test"],
+        is_hotkey_registered=is_registered,
+        register=lambda **_kw: SimpleNamespace(success=False, message="insufficient balance"),
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        deploy._ensure_registered(subtensor, _c36_wallet(), 7, SimpleNamespace(yes=True), "test")
+    assert excinfo.value.code == 1
+    assert queried == {"hotkey_ss58": "hk", "netuid": 7}
+    out = capsys.readouterr().out
+    assert "insufficient balance" in out
+    assert "Registered on metagraph" not in out
+
+
+def test_c36_ensure_registered_requires_confirmation_before_signing(monkeypatch, capsys):
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    subtensor = SimpleNamespace(
+        chain_endpoint=_C36_ENDPOINTS["test"],
+        is_hotkey_registered=lambda **_kw: False,
+        register=lambda **_kw: pytest.fail("must not sign without confirmation"),
+    )
+    with pytest.raises(SystemExit):
+        deploy._ensure_registered(subtensor, _c36_wallet(), 1, SimpleNamespace(), "test")
+    assert "--yes" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("answer", "proceeds"), [("yes", True), ("y", False), ("", False)])
+def test_c36_confirm_signing_needs_explicit_yes_on_a_tty(monkeypatch, answer, proceeds):
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda _prompt: answer)
+    if proceeds:
+        deploy._confirm_signing(SimpleNamespace(yes=False), "do a thing")
+    else:
+        with pytest.raises(SystemExit):
+            deploy._confirm_signing(SimpleNamespace(yes=False), "do a thing")
+
+
+def test_c36_cmd_register_reports_failed_subnet_registration(monkeypatch, capsys):
+    """A failed ExtrinsicResponse is truthy; the command must still exit non-zero."""
+    import argparse
+
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(bt, "Wallet", lambda **_kw: _c36_wallet())
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(
+            chain_endpoint=_C36_ENDPOINTS["test"],
+            register_subnet=lambda **_k: SimpleNamespace(success=False, message="no funds"),
+        ),
+    )
+    args = argparse.Namespace(wallet_name="w", wallet_hotkey="h", yes=True)
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.cmd_register(args)
+    assert excinfo.value.code == 1
+    out = capsys.readouterr().out
+    assert "no funds" in out
+    assert "registered successfully" not in out
+
+
+def test_c36_register_subcommand_wires_yes_flag_through_main(monkeypatch, capsys):
+    """--yes must reach the handler through the real argparse dispatcher."""
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    calls: list[str] = []
+    monkeypatch.setattr(bt, "Wallet", lambda **_kw: _c36_wallet())
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(
+            chain_endpoint=_C36_ENDPOINTS["test"],
+            register_subnet=lambda **_k: calls.append("signed") or True,
+        ),
+    )
+    base = ["testnet_deploy.py", "register", "--wallet-name", "w", "--wallet-hotkey", "h"]
+    monkeypatch.setattr(deploy.sys, "argv", base)
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 1
+    assert "--yes" in capsys.readouterr().out
+    assert calls == []
+    monkeypatch.setattr(deploy.sys, "argv", [*base, "--yes"])
+    deploy.main()
+    assert calls == ["signed"]
+
+
+def _c36_miner_argv(tmp_path, *extra):  # type: ignore[no-untyped-def]
+    constitution = tmp_path / "constitution.yaml"
+    constitution.write_text("name: t\nrules: []\n", encoding="utf-8")
+    return [
+        "testnet_deploy.py",
+        "miner",
+        "--wallet-name",
+        "w",
+        "--wallet-hotkey",
+        "h",
+        "--constitution",
+        str(constitution),
+        "--netuid",
+        "1",
+        "--trusted-validators",
+        "validator-hk",
+        *extra,
+    ]
+
+
+def test_c36_miner_main_exits_before_signing_when_unregistered_and_unconfirmed(
+    monkeypatch, tmp_path, capsys
+):
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    key = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(
+        bt, "Wallet", lambda **_kw: SimpleNamespace(name="w", hotkey=key, hotkey_str="h")
+    )
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(
+            chain_endpoint=_C36_ENDPOINTS["test"],
+            is_hotkey_registered=lambda **_k: False,
+            register=lambda **_k: pytest.fail("must not sign without confirmation"),
+            serve_axon=lambda **_k: pytest.fail("must not publish an unregistered axon"),
+        ),
+    )
+    monkeypatch.setattr(bt, "Axon", lambda **_kw: pytest.fail("must not build an axon"))
+    monkeypatch.setattr(deploy.sys, "argv", _c36_miner_argv(tmp_path))
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 1
+    assert "--yes" in capsys.readouterr().out
+
+
+def test_c36_miner_main_exits_when_axon_publication_fails(monkeypatch, tmp_path, capsys):
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    key = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+    started: list[str] = []
+
+    class Axon:
+        async def default_verify(self, _synapse):  # type: ignore[no-untyped-def]
+            return None
+
+        def attach(self, **_handlers):  # type: ignore[no-untyped-def]
+            return None
+
+        def start(self):  # type: ignore[no-untyped-def]
+            started.append("start")
+
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(
+        bt, "Wallet", lambda **_kw: SimpleNamespace(name="w", hotkey=key, hotkey_str="h")
+    )
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(
+            chain_endpoint=_C36_ENDPOINTS["test"],
+            is_hotkey_registered=lambda **_k: True,
+            serve_axon=lambda **_k: SimpleNamespace(success=False, message="rate limited"),
+        ),
+    )
+    monkeypatch.setattr(bt, "Axon", lambda **_kw: Axon())
+    monkeypatch.setattr(deploy.sys, "argv", _c36_miner_argv(tmp_path, "--yes"))
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 1
+    out = capsys.readouterr().out
+    assert "rate limited" in out
+    assert "Axon serving" not in out
+    assert started == []
+
+
+def test_c36_ensure_registered_exits_cleanly_when_status_lookup_fails(capsys):
+    deploy = _load_deploy()
+
+    def boom(**_kw):  # type: ignore[no-untyped-def]
+        raise ConnectionError("rpc down")
+
+    subtensor = SimpleNamespace(
+        chain_endpoint=_C36_ENDPOINTS["test"],
+        is_hotkey_registered=boom,
+        register=lambda **_kw: pytest.fail("must not sign when status is unknown"),
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        deploy._ensure_registered(subtensor, _c36_wallet(), 1, SimpleNamespace(yes=True), "test")
+    assert excinfo.value.code == 1
+    assert "rpc down" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("network", ["test", "local"])
+def test_c36_register_main_passes_selected_network_to_subtensor(monkeypatch, network):
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    seen: list[object] = []
+
+    def subtensor(**kwargs):  # type: ignore[no-untyped-def]
+        seen.append(kwargs)
+        return SimpleNamespace(
+            chain_endpoint=_C36_ENDPOINTS[kwargs["network"]], register_subnet=lambda **_k: True
+        )
+
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(bt, "Wallet", lambda **_kw: _c36_wallet())
+    monkeypatch.setattr(bt, "Subtensor", subtensor)
+    argv = ["testnet_deploy.py", "register", "--wallet-name", "w", "--wallet-hotkey", "h", "--yes"]
+    monkeypatch.setattr(deploy.sys, "argv", [*argv, "--network", network])
+    deploy.main()
+    assert seen == [{"network": network}]
+
+
+def test_c36_register_main_defaults_to_testnet(monkeypatch):
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    seen: list[object] = []
+
+    def subtensor(**kwargs):  # type: ignore[no-untyped-def]
+        seen.append(kwargs)
+        return SimpleNamespace(
+            chain_endpoint=_C36_ENDPOINTS[kwargs["network"]], register_subnet=lambda **_k: True
+        )
+
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(bt, "Wallet", lambda **_kw: _c36_wallet())
+    monkeypatch.setattr(bt, "Subtensor", subtensor)
+    monkeypatch.setattr(
+        deploy.sys,
+        "argv",
+        ["testnet_deploy.py", "register", "--wallet-name", "w", "--wallet-hotkey", "h", "--yes"],
+    )
+    deploy.main()
+    assert seen == [{"network": "test"}]
+
+
+@pytest.mark.parametrize(
+    "network", ["finney", "archive", "wss://entrypoint-finney.opentensor.ai:443"]
+)
+@pytest.mark.parametrize("command", ["register", "miner", "validator"])
+def test_c36_main_rejects_mainnet_and_custom_endpoints(monkeypatch, tmp_path, command, network):
+    deploy = _load_deploy()
+    monkeypatch.setattr(
+        deploy, "_check_bittensor", lambda: pytest.fail("must reject before touching bittensor")
+    )
+    argv = ["testnet_deploy.py", command, "--wallet-name", "w", "--wallet-hotkey", "h"]
+    if command != "register":
+        argv += ["--constitution", str(tmp_path / "c.yaml"), "--netuid", "1"]
+    monkeypatch.setattr(deploy.sys, "argv", [*argv, "--network", network])
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("handler", ["cmd_register", "cmd_miner", "cmd_validator"])
+def test_c36_handlers_reject_mainnet_even_when_argparse_is_bypassed(monkeypatch, handler):
+    import argparse
+
+    deploy = _load_deploy()
+    monkeypatch.setattr(
+        deploy, "_check_bittensor", lambda: pytest.fail("must reject before touching bittensor")
+    )
+    args = argparse.Namespace(
+        network="finney", wallet_name="w", wallet_hotkey="h", trusted_validators="validator-hk"
+    )
+    with pytest.raises(ValueError, match="unsupported network"):
+        getattr(deploy, handler)(args)
+
+
+def test_c36_miner_main_uses_localnet_and_names_it_in_the_prompt(monkeypatch, tmp_path, capsys):
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    key = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+    seen: list[object] = []
+
+    def subtensor(**kwargs):  # type: ignore[no-untyped-def]
+        seen.append(kwargs)
+        return SimpleNamespace(
+            chain_endpoint=_C36_ENDPOINTS["local"], is_hotkey_registered=lambda **_k: False
+        )
+
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(
+        bt, "Wallet", lambda **_kw: SimpleNamespace(name="w", hotkey=key, hotkey_str="h")
+    )
+    monkeypatch.setattr(bt, "Subtensor", subtensor)
+    monkeypatch.setattr(deploy.sys, "argv", _c36_miner_argv(tmp_path, "--network", "local"))
+    with pytest.raises(SystemExit):
+        deploy.main()
+    assert seen == [{"network": "local"}]
+    prompt_lines = [line for line in capsys.readouterr().out.splitlines() if "refusing to" in line]
+    assert len(prompt_lines) == 1
+    assert "register hotkey" in prompt_lines[0]
+    assert "network 'local'" in prompt_lines[0]
+
+
+@pytest.mark.parametrize(
+    ("network", "endpoint", "accepted"),
+    [
+        ("test", "wss://test.finney.opentensor.ai:443", True),
+        ("test", _C36_MAINNET, False),
+        ("test", "ws://127.0.0.1:9944", False),
+        ("local", "ws://127.0.0.1:9944", True),
+        ("local", "ws://localhost:9955", True),
+        ("local", "ws://[::1]:9944", True),
+        ("local", _C36_MAINNET, False),
+        ("local", "ws://127.0.0.1.evil.example:9944", False),
+        ("local", "", False),
+        ("local", None, False),
+    ],
+)
+def test_c36_verify_chain_endpoint_matches_selected_network(network, endpoint, accepted):
+    deploy = _load_deploy()
+    subtensor = SimpleNamespace(chain_endpoint=endpoint)
+    if accepted:
+        deploy._verify_chain_endpoint(subtensor, network)
+    else:
+        with pytest.raises(SystemExit) as excinfo:
+            deploy._verify_chain_endpoint(subtensor, network)
+        assert excinfo.value.code == 1
+
+
+def test_c36_verify_chain_endpoint_fails_closed_without_endpoint_attribute():
+    with pytest.raises(SystemExit):
+        _load_deploy()._verify_chain_endpoint(SimpleNamespace(), "test")
+
+
+def test_c36_register_main_refuses_local_redirected_to_mainnet(monkeypatch, capsys):
+    """BT_SUBTENSOR_CHAIN_ENDPOINT can point the SDK's "local" at mainnet."""
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(bt, "Wallet", lambda **_kw: _c36_wallet())
+    monkeypatch.setattr(
+        bt,
+        "Subtensor",
+        lambda **_kw: SimpleNamespace(
+            chain_endpoint=_C36_MAINNET,
+            register_subnet=lambda **_k: pytest.fail("must not sign on a redirected endpoint"),
+        ),
+    )
+    monkeypatch.setattr(
+        deploy.sys,
+        "argv",
+        [
+            "testnet_deploy.py",
+            "register",
+            "--wallet-name",
+            "w",
+            "--wallet-hotkey",
+            "h",
+            "--yes",
+            "--network",
+            "local",
+        ],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 1
+    out = capsys.readouterr().out
+    assert "not a loopback address" in out
+    assert "BT_SUBTENSOR_CHAIN_ENDPOINT" in out
+
+
+def test_c36_real_sdk_local_follows_env_override(monkeypatch):
+    """Pin the SDK behaviour the endpoint check exists for."""
+    pytest.importorskip("bittensor")
+    import importlib
+
+    settings = importlib.import_module("bittensor.core.settings")
+    monkeypatch.setenv("BT_SUBTENSOR_CHAIN_ENDPOINT", _C36_MAINNET)
+    try:
+        assert importlib.reload(settings).NETWORK_MAP["local"] == _C36_MAINNET
+    finally:
+        monkeypatch.delenv("BT_SUBTENSOR_CHAIN_ENDPOINT")
+        importlib.reload(settings)
+
+
+def test_c36_validator_main_passes_network_and_checks_endpoint(monkeypatch, tmp_path, capsys):
+    bt = pytest.importorskip("bittensor")
+    deploy = _load_deploy()
+    seen: list[object] = []
+
+    def subtensor(**kwargs):  # type: ignore[no-untyped-def]
+        seen.append(kwargs)
+        return SimpleNamespace(
+            chain_endpoint=_C36_MAINNET,
+            is_hotkey_registered=lambda **_k: pytest.fail("must stop at the endpoint check"),
+        )
+
+    constitution = tmp_path / "constitution.yaml"
+    constitution.write_text("name: t\nrules: []\n", encoding="utf-8")
+    monkeypatch.setattr(deploy, "_check_bittensor", lambda: None)
+    monkeypatch.setattr(
+        deploy,
+        "_load_authority_keys",
+        lambda _p: SimpleNamespace(
+            assigner_id="a", assigner_private_key=object(), request_signing_private_key=object()
+        ),
+    )
+    monkeypatch.setattr(deploy, "_load_authorized_voter_keys", lambda _p: {})
+    monkeypatch.setattr(deploy, "_build_validator_runtime", lambda *_a, **_k: (object(), object()))
+    monkeypatch.setattr(bt, "Wallet", lambda **_kw: _c36_wallet())
+    monkeypatch.setattr(bt, "Subtensor", subtensor)
+    monkeypatch.setattr(
+        deploy.sys,
+        "argv",
+        [
+            "testnet_deploy.py",
+            "validator",
+            "--wallet-name",
+            "w",
+            "--wallet-hotkey",
+            "h",
+            "--constitution",
+            str(constitution),
+            "--authorized-voters",
+            "unused.json",
+            "--authority-keys",
+            "unused.json",
+            "--netuid",
+            "1",
+            "--network",
+            "local",
+        ],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        deploy.main()
+    assert excinfo.value.code == 1
+    assert seen == [{"network": "local"}]
+    assert "not a loopback address" in capsys.readouterr().out
