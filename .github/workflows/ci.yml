@@ -21,7 +21,7 @@ jobs:
         python-version: ["3.11", "3.12"]
         extras: ["dev"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           # HistoricalGCBAdapter pins GCB-1 at 6e65db3 and git-archives it.
           # The default depth-1 checkout cannot rev-parse that ancestor.
@@ -49,7 +49,7 @@ jobs:
   typecheck:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -65,7 +65,7 @@ jobs:
   typecheck-transport:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -111,7 +111,7 @@ jobs:
     env:
       APCC_POSTGRES_DSN: host=127.0.0.1 port=5432 dbname=apcc_test user=apcc
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -197,7 +197,7 @@ jobs:
     if: always()
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -213,7 +213,7 @@ jobs:
   test-research:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 0
       - uses: actions/setup-python@v7
@@ -235,7 +235,7 @@ jobs:
   package:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -251,7 +251,7 @@ jobs:
   test-extras-bittensor:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -266,7 +266,7 @@ jobs:
   test-extras-transport:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
