@@ -255,6 +255,7 @@ class ConstitutionalMesh:
         self._agents: dict[str, _AgentInfo] = {}
         self._agent_vote_public_keys: dict[str, Ed25519PublicKey] = {}
         self._agent_vote_private_keys: dict[str, Ed25519PrivateKey] = {}
+        self._agent_vote_key_ids: dict[str, str] = {}
         registry_was_supplied = vote_registry is not None
         self._vote_registry = vote_registry or VoteSignerRegistry()
         if registry_was_supplied and (assigner_private_key is None or assigner_id is None):
@@ -337,6 +338,8 @@ class ConstitutionalMesh:
         self._custom_trust_policy = custom_policy
         self._state_generation = 0
         self._constitution_generation = 0
+        self._cached_routing_snapshot: dict[str, Any] | None = None
+        self._cached_agent_indices: dict[str, int] | None = None
         self._voter_dna: dict[str, tuple[int, str, AgentDNA]] = {}
         self._manifold: (
             GovernanceManifold | spectral_sphere_mod.SpectralSphereManifold | None
@@ -483,6 +486,7 @@ class ConstitutionalMesh:
             self._agents[agent_id] = _AgentInfo(agent_id=agent_id, domain=domain)
             self._agent_vote_public_keys[agent_id] = public_key
             self._agent_vote_private_keys.pop(agent_id, None)
+            self._agent_vote_key_ids.pop(agent_id, None)
             if self._use_manifold and agent_id not in self._agent_indices:
                 self._trust_state.register(agent_id)
                 self._sync_trust_aliases()
@@ -504,12 +508,14 @@ class ConstitutionalMesh:
             else Ed25519PrivateKey.generate()
         )
         with self._lock:
-            self._vote_registry.replace(
-                agent_id, private_key.public_key(), roles={"voter", "validator"}
+            public_key = private_key.public_key()
+            key_id = self._vote_registry.replace(
+                agent_id, public_key, roles={"voter", "validator"}
             )
             self._agents[agent_id] = _AgentInfo(agent_id=agent_id, domain=domain)
             self._agent_vote_private_keys[agent_id] = private_key
-            self._agent_vote_public_keys[agent_id] = private_key.public_key()
+            self._agent_vote_public_keys[agent_id] = public_key
+            self._agent_vote_key_ids[agent_id] = key_id
             if self._use_manifold and agent_id not in self._agent_indices:
                 self._trust_state.register(agent_id)
                 self._sync_trust_aliases()
@@ -532,6 +538,7 @@ class ConstitutionalMesh:
             self._agents.pop(agent_id, None)
             self._agent_vote_public_keys.pop(agent_id, None)
             self._agent_vote_private_keys.pop(agent_id, None)
+            self._agent_vote_key_ids.pop(agent_id, None)
             self._vote_registry.unregister(agent_id)
             if self._use_manifold and agent_id in self._agent_indices:
                 self._trust_state.unregister(agent_id)
@@ -677,7 +684,12 @@ class ConstitutionalMesh:
             snapshot = self._routing_snapshot_locked()
             snapshot_hash = snapshot["constitution_hash"]
             trust_raw = snapshot["trust"]
-            agent_indices = dict(self._agent_indices)
+            if (
+                self._cached_agent_indices is None
+                or self._cached_agent_indices != self._agent_indices
+            ):
+                self._cached_agent_indices = dict(self._agent_indices)
+            agent_indices = self._cached_agent_indices
             selection_seed = f"{self._rng.getrandbits(256):064x}"
 
         dna_result = dna.validate(content)
@@ -726,6 +738,7 @@ class ConstitutionalMesh:
             quorum=effective_quorum,
             selection_seed=selection_seed,
             issued_at=issued_at,
+            _derived_key_id=self._assigner_key_id,
         )
         assignment = _new_peer_assignment_with_digest(
             assignment_id=assignment_id,
@@ -786,7 +799,10 @@ class ConstitutionalMesh:
 
     def _routing_snapshot_locked(self) -> dict[str, Any]:
         """Capture every input that can invalidate snapshot-compute-commit."""
-        return {
+        cached = self._cached_routing_snapshot
+        if cached is not None and self._routing_snapshot_matches_locked(cached):
+            return dict(cached)
+        snapshot: dict[str, Any] = {
             "generation": self._state_generation,
             "constitution_generation": self._constitution_generation,
             "constitution_hash": self.constitutional_hash,
@@ -800,10 +816,52 @@ class ConstitutionalMesh:
             },
             "trust": self._copy_raw_trust_locked(),
         }
+        self._cached_routing_snapshot = snapshot
+        return dict(snapshot)
 
     def _routing_snapshot_matches_locked(self, snapshot: dict[str, Any]) -> bool:
-        current = self._routing_snapshot_locked()
-        return current == snapshot
+        if (
+            len(snapshot) != 10
+            or snapshot.get("generation") != self._state_generation
+            or snapshot.get("constitution_generation") != self._constitution_generation
+            or snapshot.get("constitution_hash") != self.constitutional_hash
+            or snapshot.get("dna_id") != id(self._dna)
+            or snapshot.get("dna_hash") != self._dna.hash
+            or snapshot.get("dna_disabled") != self._dna.is_disabled
+            or snapshot.get("policy_id") != id(self._custom_trust_policy)
+        ):
+            return False
+        agents = snapshot.get("agents")
+        reputations = snapshot.get("reputations")
+        if (
+            not isinstance(agents, frozenset)
+            or not isinstance(reputations, dict)
+            or len(agents) != len(self._agents)
+            or len(reputations) != len(self._agents)
+        ):
+            return False
+        for agent_id, info in self._agents.items():
+            if agent_id not in agents or agent_id not in reputations:
+                return False
+            cached_rep = reputations[agent_id]
+            live_rep = info.reputation
+            if cached_rep is not live_rep and cached_rep != live_rep:
+                return False
+        cached_trust = snapshot.get("trust")
+        if not self._use_manifold or self._manifold is None:
+            return cached_trust is None
+        if not isinstance(cached_trust, list):
+            return False
+        live_trust = self._manifold.trust_matrix
+        if len(cached_trust) != len(live_trust):
+            return False
+        for cached_row, live_row in zip(cached_trust, live_trust):
+            if len(cached_row) != len(live_row):
+                return False
+            for cached_val, live_val in zip(cached_row, live_row):
+                if cached_val is not live_val and cached_val != live_val:
+                    return False
+        return True
 
     def _select_peers_unlocked(
         self,
@@ -1952,6 +2010,12 @@ class ConstitutionalMesh:
         arriving after quorum are individually adjusted on arrival.
         Manifold updates are applied exactly once at first settlement.
         """
+        if assignment_id not in self._final_results:
+            assignment = self._assignments.get(assignment_id)
+            if assignment is not None:
+                self._require_current_assignment_constitution(assignment)
+                if len(self._votes.get(assignment_id, ())) < len(assignment.peers):
+                    return
         result = self.get_result(assignment_id)
         if not result.quorum_met:
             return
@@ -2017,6 +2081,9 @@ class ConstitutionalMesh:
                 return False
             assignment = self._assignments.get(assignment_id)
             if assignment is None:
+                return False
+            self._require_current_assignment_constitution(assignment)
+            if len(self._votes.get(assignment_id, ())) < len(assignment.peers):
                 return False
             return self._preview_result(assignment).quorum_met
 
@@ -2903,6 +2970,7 @@ class ConstitutionalMesh:
                     quorum=quorum,
                     evidence_mode=evidence_mode,
                     assignment_digest=assignment.signed_assignment_digest,
+                    _derived_key_id=self._agent_vote_key_ids.get(voter_id),
                 )
             else:
                 envelope = create_vote_envelope(

@@ -746,9 +746,14 @@ def sign_assignment(
     content_hash: str, constitutional_hash: str, assigned_peers: Sequence[str],
     quorum: int, selection_seed: str, issued_at: float, key_id: str | None = None,
     protocol_version: int = SIGNED_ASSIGNMENT_PROTOCOL_VERSION,
+    _derived_key_id: str | None = None,
 ) -> SignedAssignment:
     key = _private(private_key)
-    derived = key_id_for_public_key(key.public_key())
+    derived = (
+        key_id_for_public_key(key.public_key())
+        if _derived_key_id is None
+        else _derived_key_id
+    )
     if key_id is not None and _hex64(key_id, "key_id") != derived:
         raise ValueError("key_id does not match the assignment signing key")
     norm_assigner_id = normalize_voter_id(assigner_id)
