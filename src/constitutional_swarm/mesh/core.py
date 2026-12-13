@@ -34,7 +34,6 @@ import os
 import random
 import threading
 import time
-import uuid
 import warnings
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
@@ -128,6 +127,30 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+_urandom = os.urandom
+
+
+def _fast_uuid4_hex() -> str:
+    """Return ``uuid.uuid4().hex``-equivalent output without a UUID object.
+
+    Draws 16 bytes from the OS CSPRNG and sets the RFC 4122 version (4) and
+    variant (10xx) bits, exactly as :func:`uuid.uuid4` does.
+    """
+    raw = bytearray(_urandom(16))
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return raw.hex()
+
+
+def _fast_assignment_id() -> str:
+    """Return a 12-hex-char id equivalent to ``uuid.uuid4().hex[:12]``.
+
+    The first 6 bytes of a v4 UUID carry no version/variant bits, so they are
+    uniformly random CSPRNG output.
+    """
+    return _urandom(6).hex()
+
 
 _MAX_QUARANTINED_SETTLEMENT_IDS = 1_000
 # Per-signer bound on remembered remote vote request nonces.
@@ -732,7 +755,7 @@ class ConstitutionalMesh:
         )
 
         payload_hash = content_hash(content)
-        assignment_id = uuid.uuid4().hex[:12]
+        assignment_id = _fast_assignment_id()
         issued_at = time.time()
         effective_quorum = max(self._quorum, len(peers) // 2 + 1)
         signed_assignment = sign_assignment(
@@ -1371,7 +1394,7 @@ class ConstitutionalMesh:
                 encoding=serialization.Encoding.Raw,
                 format=serialization.PublicFormat.Raw,
             ).hex()
-            nonce = uuid.uuid4().hex
+            nonce = _fast_uuid4_hex()
             timestamp = time.time()
             request_signer_public_key = self.get_request_signing_public_key()
             request_signature = self._request_signing_private_key.sign(
@@ -2972,7 +2995,7 @@ class ConstitutionalMesh:
                     constitutional_hash=assignment.constitutional_hash,
                     decision="approved" if approved else "denied",
                     reason=reason,
-                    nonce=uuid.uuid4().hex,
+                    nonce=_fast_uuid4_hex(),
                     issued_at=time.time(),
                     assigned_peers_hash=assignment.assigned_peers_hash,
                     assigned_peer_count=len(assignment.peers),
@@ -2993,7 +3016,7 @@ class ConstitutionalMesh:
                     constitutional_hash=assignment.constitutional_hash,
                     decision="approved" if approved else "denied",
                     reason=reason,
-                    nonce=uuid.uuid4().hex,
+                    nonce=_fast_uuid4_hex(),
                     issued_at=time.time(),
                     assigned_peers=assignment.peers,
                     quorum=quorum,
