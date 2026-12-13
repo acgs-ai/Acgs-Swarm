@@ -337,8 +337,10 @@ class ConstitutionalMesh:
         self._trust_policy = resolved_policy
         self._custom_trust_policy = custom_policy
         self._state_generation = 0
+        self._reputation_epoch: list[int] = [0]
         self._constitution_generation = 0
         self._cached_routing_snapshot: dict[str, Any] | None = None
+        self._cached_agents_frozenset: frozenset[str] | None = None
         self._cached_agent_indices: dict[str, int] | None = None
         self._voter_dna: dict[str, tuple[int, str, AgentDNA]] = {}
         self._manifold: (
@@ -483,7 +485,10 @@ class ConstitutionalMesh:
             self._vote_registry.replace(
                 agent_id, public_key, roles={"voter", "validator"}
             )
-            self._agents[agent_id] = _AgentInfo(agent_id=agent_id, domain=domain)
+            self._agents[agent_id] = _AgentInfo(
+                agent_id=agent_id, domain=domain, _rep_epoch=self._reputation_epoch
+            )
+            self._cached_agents_frozenset = None
             self._agent_vote_public_keys[agent_id] = public_key
             self._agent_vote_private_keys.pop(agent_id, None)
             self._agent_vote_key_ids.pop(agent_id, None)
@@ -512,7 +517,10 @@ class ConstitutionalMesh:
             key_id = self._vote_registry.replace(
                 agent_id, public_key, roles={"voter", "validator"}
             )
-            self._agents[agent_id] = _AgentInfo(agent_id=agent_id, domain=domain)
+            self._agents[agent_id] = _AgentInfo(
+                agent_id=agent_id, domain=domain, _rep_epoch=self._reputation_epoch
+            )
+            self._cached_agents_frozenset = None
             self._agent_vote_private_keys[agent_id] = private_key
             self._agent_vote_public_keys[agent_id] = public_key
             self._agent_vote_key_ids[agent_id] = key_id
@@ -536,6 +544,7 @@ class ConstitutionalMesh:
         agent_id = self._normalize_agent_id(agent_id)
         with self._lock:
             self._agents.pop(agent_id, None)
+            self._cached_agents_frozenset = None
             self._agent_vote_public_keys.pop(agent_id, None)
             self._agent_vote_private_keys.pop(agent_id, None)
             self._agent_vote_key_ids.pop(agent_id, None)
@@ -802,15 +811,20 @@ class ConstitutionalMesh:
         cached = self._cached_routing_snapshot
         if cached is not None and self._routing_snapshot_matches_locked(cached):
             return dict(cached)
+        agents_set = self._cached_agents_frozenset
+        if agents_set is None:
+            agents_set = frozenset(self._agents)
+            self._cached_agents_frozenset = agents_set
         snapshot: dict[str, Any] = {
             "generation": self._state_generation,
+            "rep_epoch": self._reputation_epoch[0],
             "constitution_generation": self._constitution_generation,
             "constitution_hash": self.constitutional_hash,
             "dna_id": id(self._dna),
             "dna_hash": self._dna.hash,
             "dna_disabled": self._dna.is_disabled,
             "policy_id": id(self._custom_trust_policy),
-            "agents": frozenset(self._agents),
+            "agents": agents_set,
             "reputations": {
                 agent_id: info.reputation for agent_id, info in self._agents.items()
             },
@@ -821,8 +835,9 @@ class ConstitutionalMesh:
 
     def _routing_snapshot_matches_locked(self, snapshot: dict[str, Any]) -> bool:
         if (
-            len(snapshot) != 10
+            len(snapshot) != 11
             or snapshot.get("generation") != self._state_generation
+            or snapshot.get("rep_epoch") != self._reputation_epoch[0]
             or snapshot.get("constitution_generation") != self._constitution_generation
             or snapshot.get("constitution_hash") != self.constitutional_hash
             or snapshot.get("dna_id") != id(self._dna)
@@ -840,13 +855,6 @@ class ConstitutionalMesh:
             or len(reputations) != len(self._agents)
         ):
             return False
-        for agent_id, info in self._agents.items():
-            if agent_id not in agents or agent_id not in reputations:
-                return False
-            cached_rep = reputations[agent_id]
-            live_rep = info.reputation
-            if cached_rep is not live_rep and cached_rep != live_rep:
-                return False
         cached_trust = snapshot.get("trust")
         if not self._use_manifold or self._manifold is None:
             return cached_trust is None

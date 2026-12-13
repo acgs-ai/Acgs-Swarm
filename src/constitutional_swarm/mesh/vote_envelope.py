@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import json.encoder
 import math
 import re
 import threading
 import unicodedata
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
@@ -29,8 +30,11 @@ _ROOT_DOMAIN = b"constitutional-swarm.vote-envelope-root.v2\x00"
 _ASSIGNED_PEERS_DOMAIN = b"constitutional-swarm.assigned-peers.v1\x00"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX128 = re.compile(r"[0-9a-f]{128}")
-_HEX64_FULLMATCH = _HEX64.fullmatch
-_HEX128_FULLMATCH = _HEX128.fullmatch
+_HEX_BYTES_DEL = b"0123456789abcdef"
+_ENCODE_JSON_STR: Callable[[str], str] = (
+    getattr(json.encoder, "c_encode_basestring", None)
+    or json.encoder.encode_basestring
+)
 _V2_FIELDS = (
     "protocol_version",
     "voter_id",
@@ -136,13 +140,23 @@ def _hex(value: str, pattern: re.Pattern[str], name: str) -> str:
 
 
 def _hex64(value: str, name: str) -> str:
-    if type(value) is not str or _HEX64_FULLMATCH(value) is None:
+    if (
+        type(value) is not str
+        or len(value) != 64
+        or not value.isascii()
+        or bool(value.encode("ascii").translate(None, _HEX_BYTES_DEL))
+    ):
         raise ValueError(f"{name} must be canonical lowercase hex")
     return value
 
 
 def _hex128(value: str, name: str) -> str:
-    if type(value) is not str or _HEX128_FULLMATCH(value) is None:
+    if (
+        type(value) is not str
+        or len(value) != 128
+        or not value.isascii()
+        or bool(value.encode("ascii").translate(None, _HEX_BYTES_DEL))
+    ):
         raise ValueError(f"{name} must be canonical lowercase hex")
     return value
 
@@ -1056,36 +1070,44 @@ def _canonical_vote_envelope_bytes_from_values(
     assignment_digest: str,
     signature: str | None = None,
 ) -> bytes:
-    payload: dict[str, object] = {
-        "artifact_id": artifact_id,
-        "assigned_peer_count": assigned_peer_count,
-        "assigned_peers_hash": assigned_peers_hash,
-    }
-    if protocol_version == 3:
-        payload["assignment_digest"] = assignment_digest
-    payload["assignment_id"] = assignment_id
-    payload["constitutional_hash"] = constitutional_hash
-    payload["content_hash"] = content_hash
-    payload["decision"] = decision
-    payload["evidence_mode"] = evidence_mode
-    payload["issued_at"] = issued_at
-    payload["key_id"] = key_id
-    payload["nonce"] = nonce
-    payload["producer_id"] = producer_id
-    payload["protocol_version"] = protocol_version
-    payload["quorum"] = quorum
-    payload["reason"] = reason
-    if signature is not None:
-        payload["signature"] = signature
-    payload["task_id"] = task_id
-    payload["voter_id"] = voter_id
+    if type(issued_at) is not float or not math.isfinite(issued_at):
+        raise ValueError("Out of range float values are not JSON compliant")
+    if (
+        type(protocol_version) is not int
+        or type(assigned_peer_count) is not int
+        or type(quorum) is not int
+    ):
+        raise TypeError("integer envelope fields must be exact ints")
+    enc = _ENCODE_JSON_STR
+    digest_part = (
+        f'"assignment_digest":{enc(assignment_digest)},'
+        if protocol_version == 3
+        else ""
+    )
+    sig_part = f'"signature":{enc(signature)},' if signature is not None else ""
+    body = (
+        f'{{"artifact_id":{enc(artifact_id)},'
+        f'"assigned_peer_count":{assigned_peer_count},'
+        f'"assigned_peers_hash":{enc(assigned_peers_hash)},'
+        f"{digest_part}"
+        f'"assignment_id":{enc(assignment_id)},'
+        f'"constitutional_hash":{enc(constitutional_hash)},'
+        f'"content_hash":{enc(content_hash)},'
+        f'"decision":{enc(decision)},'
+        f'"evidence_mode":{enc(evidence_mode)},'
+        f'"issued_at":{issued_at!r},'
+        f'"key_id":{enc(key_id)},'
+        f'"nonce":{enc(nonce)},'
+        f'"producer_id":{enc(producer_id)},'
+        f'"protocol_version":{protocol_version},'
+        f'"quorum":{quorum},'
+        f'"reason":{enc(reason)},'
+        f"{sig_part}"
+        f'"task_id":{enc(task_id)},'
+        f'"voter_id":{enc(voter_id)}}}'
+    )
     domain = _VOTE_DOMAIN_V3 if protocol_version == 3 else _VOTE_DOMAIN_V2
-    return domain + json.dumps(
-        payload,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode()
+    return domain + body.encode()
 
 
 def _canonical_vote_envelope_bytes_unchecked(
