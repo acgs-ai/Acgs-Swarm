@@ -167,12 +167,14 @@ def _hex128(value: str, name: str) -> str:
 
 def _public(value: Ed25519PublicKey | bytes | str) -> Ed25519PublicKey:
     if isinstance(value, Ed25519PublicKey):
-        return value
-    raw = (
-        bytes.fromhex(_hex64(str.__str__(value), "public key"))
-        if isinstance(value, str)
-        else value
-    )
+        raw = value.public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+    elif isinstance(value, str):
+        raw = bytes.fromhex(_hex64(str.__str__(value), "public key"))
+    else:
+        raw = value
     if not isinstance(raw, bytes):
         raise TypeError("invalid public key type")
     try:
