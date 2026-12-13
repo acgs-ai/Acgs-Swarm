@@ -1044,8 +1044,8 @@ class ConstitutionalMesh:
     ) -> ValidationVote:
         """Install one already-verified envelope; callers verify exactly once."""
         assignment_id = assignment.assignment_id
-        existing = self._votes.get(assignment_id, [])
-        if any(v.voter_id == voter_id for v in existing):
+        existing = self._votes.get(assignment_id)
+        if existing is not None and any(v.voter_id == voter_id for v in existing):
             raise DuplicateVoteError(f"{voter_id} already voted on {assignment_id}")
         self._signed_envelopes_by_signature.pop(verified.signature, None)
 
@@ -1059,11 +1059,17 @@ class ConstitutionalMesh:
             content_hash=assignment.content_hash,
             timestamp=time.time(),
         )
-        self._votes[assignment_id] = [*existing, vote]
-        self._vote_envelopes[assignment_id] = [
-            *self._vote_envelopes.get(assignment_id, []),
-            verified,
-        ]
+        # Internal lists are mutated only under self._lock and are always copied
+        # (tuple/list) before leaving the mesh, so in-place appends are safe.
+        if existing is None:
+            self._votes[assignment_id] = [vote]
+        else:
+            existing.append(vote)
+        envelopes = self._vote_envelopes.get(assignment_id)
+        if envelopes is None:
+            self._vote_envelopes[assignment_id] = [verified]
+        else:
+            envelopes.append(verified)
         self._total_votes += 1
         self._agents[voter_id].validations_performed += 1
 
@@ -2115,9 +2121,15 @@ class ConstitutionalMesh:
             if assignment is None:
                 return False
             self._require_current_assignment_constitution(assignment)
-            if len(self._votes.get(assignment_id, ())) < len(assignment.peers):
+            votes = self._votes.get(assignment_id, ())
+            if len(votes) < len(assignment.peers):
                 return False
-            return self._preview_result(assignment).quorum_met
+            votes_for = sum(1 for v in votes if v.approved)
+            accepted, rejected = self._settlement_outcomes(
+                assignment, votes_for=votes_for, votes_against=len(votes) - votes_for
+            )
+            # Mirrors _preview_result: quorum_met requires zero pending votes.
+            return len(votes) == len(assignment.peers) and (accepted or rejected)
 
     def _preview_result(self, assignment: PeerAssignment) -> MeshResult:
         """Compute the current non-final view of an assignment."""

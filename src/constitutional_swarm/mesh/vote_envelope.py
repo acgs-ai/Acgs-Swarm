@@ -197,6 +197,13 @@ def _public(value: Ed25519PublicKey | bytes | str) -> Ed25519PublicKey:
         raise ValueError("public key must contain exactly 32 Ed25519 bytes") from exc
 
 
+# Exact runtime class of keys built by ``Ed25519PublicKey.from_public_bytes`` (the
+# abstract ``Ed25519PublicKey`` is never the concrete ``type()`` of a real key).
+_CONCRETE_ED25519_PUBLIC_KEY: type[Ed25519PublicKey] = type(
+    Ed25519PrivateKey.from_private_bytes(bytes(32)).public_key()
+)
+
+
 def _private(value: Ed25519PrivateKey | bytes | str) -> Ed25519PrivateKey:
     if isinstance(value, Ed25519PrivateKey):
         return value
@@ -878,6 +885,25 @@ def _producer_key_matches(
     ) == _raw_public_bytes(assigner_key)
 
 
+def _authorized_public(
+    registry: VoteSignerRegistryView, key: Ed25519PublicKey
+) -> Ed25519PublicKey:
+    """Return a detached verification key for a registry-authorized signer.
+
+    The built-in registries only ever store keys produced by ``_public`` (rebuilt
+    from raw bytes), so when the registry is an exact built-in type and the key is
+    the exact concrete backend type, a second raw-bytes rebuild is redundant. Any
+    other registry or key type (subclasses, duck-typed views, proxies) is still
+    rebuilt fail-closed through ``_public``.
+    """
+    registry_type = type(registry)
+    if (
+        registry_type is VoteSignerRegistry or registry_type is FrozenVoteSignerRegistry
+    ) and type(key) is _CONCRETE_ED25519_PUBLIC_KEY:
+        return key
+    return _public(key)
+
+
 def _verify_signed_assignment(
     assignment: SignedAssignment | Mapping[str, object], registry: VoteSignerRegistryView,
     *, task_id: str, assignment_id: str, producer_id: str, artifact_id: str,
@@ -895,7 +921,9 @@ def _verify_signed_assignment(
     ):
         raise ValueError("signed assignment assigner key does not match the pinned assigner key")
     registry.validate_trust_root()
-    key = _public(registry.authorize(item.assigner_id, item.key_id, role="assigner"))
+    key = _authorized_public(
+        registry, registry.authorize(item.assigner_id, item.key_id, role="assigner")
+    )
     if item.assigner_id == normalize_voter_id(item.producer_id):
         raise ValueError(
             "signed assignment assigner identity must differ from producer identity"
@@ -1365,7 +1393,9 @@ def _verify_vote_envelope_validated(
     replay_guard: Any | None = None,
     expected_assignment_digest: str | None = None,
 ) -> tuple[VoteEnvelope, Ed25519PublicKey]:
-    key = _public(registry.authorize(item.voter_id, item.key_id, role=required_role))
+    key = _authorized_public(
+        registry, registry.authorize(item.voter_id, item.key_id, role=required_role)
+    )
     if item.task_id != task_id:
         raise ValueError("vote envelope task_id binding does not match")
     if item.assignment_id != assignment_id:
