@@ -49,6 +49,77 @@ class PeerAssignment:
             )
 
 
+def _new_peer_assignment_with_digest(
+    *,
+    assignment_id: str,
+    producer_id: str,
+    artifact_id: str,
+    content: str,
+    content_hash: str,
+    peers: tuple[str, ...],
+    constitutional_hash: str,
+    timestamp: float,
+    task_id: str = "",
+    is_recovered: bool = False,
+    assigned_peers_hash: str = "",
+    assigned_peer_count: int = 0,
+    quorum: int = 0,
+    evidence_mode: Literal["independent", "single_operator_dev"] | None = None,
+    signed_assignment: SignedAssignment | None = None,
+    signed_assignment_digest_value: str = "",
+) -> PeerAssignment:
+    """Construct a PeerAssignment with a pre-computed signed_assignment_digest."""
+    item = object.__new__(PeerAssignment)
+    object.__setattr__(item, "assignment_id", assignment_id)
+    object.__setattr__(item, "producer_id", producer_id)
+    object.__setattr__(item, "artifact_id", artifact_id)
+    object.__setattr__(item, "content", content)
+    object.__setattr__(item, "content_hash", content_hash)
+    object.__setattr__(item, "peers", peers)
+    object.__setattr__(item, "constitutional_hash", constitutional_hash)
+    object.__setattr__(item, "timestamp", timestamp)
+    object.__setattr__(item, "task_id", task_id)
+    object.__setattr__(item, "is_recovered", is_recovered)
+    object.__setattr__(item, "assigned_peers_hash", assigned_peers_hash)
+    object.__setattr__(item, "assigned_peer_count", assigned_peer_count)
+    object.__setattr__(item, "quorum", quorum)
+    object.__setattr__(item, "evidence_mode", evidence_mode)
+    object.__setattr__(item, "signed_assignment", signed_assignment)
+    object.__setattr__(
+        item,
+        "signed_assignment_digest",
+        signed_assignment_digest_value if signed_assignment is not None else "",
+    )
+    return item
+
+
+def _replace_peer_assignment(
+    assignment: PeerAssignment,
+    *,
+    is_recovered: bool | None = None,
+    content: str | None = None,
+) -> PeerAssignment:
+    """Clone a PeerAssignment preserving its cached signed_assignment_digest."""
+    return _new_peer_assignment_with_digest(
+        assignment_id=assignment.assignment_id,
+        producer_id=assignment.producer_id,
+        artifact_id=assignment.artifact_id,
+        content=assignment.content if content is None else content,
+        content_hash=assignment.content_hash,
+        peers=assignment.peers,
+        constitutional_hash=assignment.constitutional_hash,
+        timestamp=assignment.timestamp,
+        task_id=assignment.task_id,
+        is_recovered=assignment.is_recovered if is_recovered is None else is_recovered,
+        assigned_peers_hash=assignment.assigned_peers_hash,
+        assigned_peer_count=assignment.assigned_peer_count,
+        quorum=assignment.quorum,
+        evidence_mode=assignment.evidence_mode,
+        signed_assignment=assignment.signed_assignment,
+        signed_assignment_digest_value=assignment.signed_assignment_digest,
+    )
+
+
 @dataclass
 class _AgentInfo:
     agent_id: str
