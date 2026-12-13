@@ -120,13 +120,21 @@ def _replace_peer_assignment(
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class _AgentInfo:
     agent_id: str
     domain: str
     reputation: float = 1.0
     validations_performed: int = 0
     validations_received: int = 0
+    _rep_epoch: list[int] | None = field(default=None, repr=False, compare=False)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        object.__setattr__(self, name, value)
+        if name == "reputation":
+            epoch = getattr(self, "_rep_epoch", None)
+            if epoch is not None:
+                epoch[0] += 1
 
 
 def _trust_variance(matrix: tuple[tuple[float, ...], ...]) -> float:
