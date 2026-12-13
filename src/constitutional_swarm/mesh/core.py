@@ -811,7 +811,7 @@ class ConstitutionalMesh:
                 raise MeshSnapshotStaleError(
                     f"Assigned peers unregistered during validation: {missing}"
                 )
-            if assignment.constitutional_hash != self.constitutional_hash:
+            if assignment.constitutional_hash != self._constitution.hash:
                 raise MeshSnapshotStaleError(
                     "constitution hash changed during validation"
                 )
@@ -843,7 +843,7 @@ class ConstitutionalMesh:
             "generation": self._state_generation,
             "rep_epoch": self._reputation_epoch[0],
             "constitution_generation": self._constitution_generation,
-            "constitution_hash": self.constitutional_hash,
+            "constitution_hash": self._constitution.hash,
             "dna_id": id(self._dna),
             "dna_hash": self._dna.hash,
             "dna_disabled": self._dna.is_disabled,
@@ -863,7 +863,7 @@ class ConstitutionalMesh:
             or snapshot.get("generation") != self._state_generation
             or snapshot.get("rep_epoch") != self._reputation_epoch[0]
             or snapshot.get("constitution_generation") != self._constitution_generation
-            or snapshot.get("constitution_hash") != self.constitutional_hash
+            or snapshot.get("constitution_hash") != self._constitution.hash
             or snapshot.get("dna_id") != id(self._dna)
             or snapshot.get("dna_hash") != self._dna.hash
             or snapshot.get("dna_disabled") != self._dna.is_disabled
@@ -1679,7 +1679,7 @@ class ConstitutionalMesh:
     def _require_current_assignment_constitution(
         self, assignment: PeerAssignment
     ) -> None:
-        if assignment.constitutional_hash != self.constitutional_hash:
+        if assignment.constitutional_hash != self._constitution.hash:
             # Self-heal the rotation-gated discard if a mismatch ever arises otherwise.
             self._stale_assignments_possible = True
             raise MeshSnapshotStaleError(
@@ -1688,14 +1688,14 @@ class ConstitutionalMesh:
 
     def _constitution_fence_locked(self) -> tuple[int, str]:
         """Capture the active constitution generation and content hash."""
-        return self._constitution_generation, self.constitutional_hash
+        return self._constitution_generation, self._constitution.hash
 
     def _constitution_fence_matches_locked(self, fence: tuple[int, str]) -> bool:
         """Return whether no constitution rotation crossed an external I/O phase."""
         generation, constitutional_hash = fence
         return (
             self._constitution_generation == generation
-            and self.constitutional_hash == constitutional_hash
+            and self._constitution.hash == constitutional_hash
         )
 
     # -- Stats -------------------------------------------------------------
@@ -1730,7 +1730,7 @@ class ConstitutionalMesh:
             assignment_id
             for assignment_id, assignment in self._assignments.items()
             if not assignment.is_recovered
-            and assignment.constitutional_hash != self.constitutional_hash
+            and assignment.constitutional_hash != self._constitution.hash
         ]
         for assignment_id in stale_ids:
             self._pop_assignment_locked(assignment_id)
@@ -1788,7 +1788,7 @@ class ConstitutionalMesh:
         with self._lock:
             return {
                 "agents": len(self._agents),
-                "constitutional_hash": self.constitutional_hash,
+                "constitutional_hash": self._constitution.hash,
                 "total_validations": total_validations,
                 "settled": settled,
                 "pending": pending,
@@ -2411,7 +2411,7 @@ class ConstitutionalMesh:
             raise ValueError("Persisted settlement constitutional hash tags disagree")
         if result.proof is not None and result.proof.constitutional_hash not in tags:
             raise ValueError("Persisted settlement proof constitutional hash disagrees")
-        return assignment.constitutional_hash == self.constitutional_hash
+        return assignment.constitutional_hash == self._constitution.hash
 
     def _verified_settlement_evidence(
         self,
