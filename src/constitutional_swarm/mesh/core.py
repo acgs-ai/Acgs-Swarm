@@ -69,6 +69,8 @@ from constitutional_swarm.mesh.peers import (
     PeerAssignment,
     _AgentInfo,
     _matrix_spectral_norm,
+    _new_peer_assignment_with_digest,
+    _replace_peer_assignment,
     _summarize_metric,
     _trust_variance,
 )
@@ -83,6 +85,9 @@ from constitutional_swarm.mesh.vote_envelope import (
     SignedAssignment,
     VoteEnvelope,
     VoteSignerRegistry,
+    _assigned_peers_hash_from_canonical,
+    _sign_vote_envelope_prehashed,
+    _signed_assignment_digest_unchecked,
     canonical_assigned_peers_hash,
     content_hash,
     key_id_for_public_key,
@@ -94,7 +99,7 @@ from constitutional_swarm.mesh.vote_envelope import (
     signed_assignment_digest,
     signed_assignment_from_dict,
     signed_assignment_to_dict,
-    compute_vote_envelope_root,
+    compute_vote_envelope_root_from_hashes,
     verify_assignment_vote_envelopes,
     verify_vote_envelope,
     vote_envelope_from_dict,
@@ -722,7 +727,7 @@ class ConstitutionalMesh:
             selection_seed=selection_seed,
             issued_at=issued_at,
         )
-        assignment = PeerAssignment(
+        assignment = _new_peer_assignment_with_digest(
             assignment_id=assignment_id,
             producer_id=producer_id,
             artifact_id=artifact_id,
@@ -732,13 +737,16 @@ class ConstitutionalMesh:
             constitutional_hash=snapshot_hash,
             timestamp=issued_at,
             task_id=task_id,
-            assigned_peers_hash=canonical_assigned_peers_hash(
+            assigned_peers_hash=_assigned_peers_hash_from_canonical(
                 signed_assignment.assigned_peers
             ),
             assigned_peer_count=len(signed_assignment.assigned_peers),
             quorum=signed_assignment.quorum,
             evidence_mode=self._evidence_mode,
             signed_assignment=signed_assignment,
+            signed_assignment_digest_value=_signed_assignment_digest_unchecked(
+                signed_assignment
+            ),
         )
 
         with self._lock:
@@ -1041,19 +1049,31 @@ class ConstitutionalMesh:
                 settled_at=settled_at,
                 signed_assignment=assignment.signed_assignment,
             )
-            settled_votes = list(self._vote_envelopes.get(assignment_id, []))
-            pending_record = self._record_with_serialized_votes(
-                self._build_settlement_record(assignment, final),
-                settled_votes,
-            )
-            recovered_assignment = replace(assignment, is_recovered=True)
-            settled_record = self._build_settlement_record(recovered_assignment, final)
+            has_store = self._settlement_store is not None
+            settled_votes: list[VoteEnvelope] = []
+            pending_record: SettlementRecord | None = None
+            settled_record: SettlementRecord | None = None
+            if has_store:
+                settled_votes = list(self._vote_envelopes.get(assignment_id, []))
+                pending_record = self._record_with_serialized_votes(
+                    self._build_settlement_record(assignment, final),
+                    settled_votes,
+                )
+                recovered_assignment = _replace_peer_assignment(
+                    assignment, is_recovered=True
+                )
+                settled_record = self._build_settlement_record(
+                    recovered_assignment, final
+                )
+            else:
+                recovered_assignment = assignment
             settlement_fence = self._constitution_fence_locked()
         # Persist outside the lock — store I/O must not block mesh operations.
         # A durable pending marker is written first so startup reconciliation can
         # recover frozen-but-not-yet-durable settlements after a crash.
         try:
             if self._settlement_store is not None:
+                assert pending_record is not None
                 self._settlement_store.mark_pending(pending_record)
                 self._maybe_crash("after-pending")
             with self._lock:
@@ -1068,12 +1088,17 @@ class ConstitutionalMesh:
                 # This install is the settlement linearization point. A later
                 # rotation may make the result historical while Phase 2 persists.
                 self._remember_final_result_locked(assignment_id, final)
-            self._persist_settlement_record(settled_record, votes=settled_votes)
+            if settled_record is not None:
+                self._persist_settlement_record(settled_record, votes=settled_votes)
             self._maybe_crash("after-append")
             if self._settlement_store is not None:
                 self._settlement_store.clear_pending(assignment_id)
             with self._lock:
-                self._put_assignment_locked(replace(recovered_assignment, content=""))
+                self._put_assignment_locked(
+                    _replace_peer_assignment(
+                        recovered_assignment, is_recovered=True, content=""
+                    )
+                )
                 self._votes.pop(assignment_id, None)
                 self._purge_signed_envelopes_locked(assignment_id)
                 self._settled_assignments.discard(assignment_id)
@@ -2054,12 +2079,15 @@ class ConstitutionalMesh:
         """Bind one signed response to the mesh's complete assignment metadata."""
         if assignment.signed_assignment is None:
             raise ValueError("signed assignment evidence is required")
+        expected_peers_hash = (
+            assignment.assigned_peers_hash
+            or canonical_assigned_peers_hash(assignment.peers)
+        )
         if (
             envelope.protocol_version != 3
             or envelope.assignment_digest != assignment.signed_assignment_digest
             or envelope.assigned_peer_count != len(assignment.peers)
-            or envelope.assigned_peers_hash
-            != canonical_assigned_peers_hash(assignment.peers)
+            or envelope.assigned_peers_hash != expected_peers_hash
             or envelope.quorum != self._effective_quorum(assignment)
             or envelope.evidence_mode != self._assignment_evidence_mode(assignment)
         ):
@@ -2076,7 +2104,7 @@ class ConstitutionalMesh:
         envelopes = tuple(self._vote_envelopes.get(assignment.assignment_id, ()))
         ordered = tuple(sorted(envelopes, key=lambda item: (item.voter_id, item.key_id)))
         vote_hashes = tuple(vote_envelope_hash(item) for item in ordered)
-        root_hash = compute_vote_envelope_root(
+        root_hash = compute_vote_envelope_root_from_hashes(
             task_id=assignment.task_id,
             assignment_id=assignment.assignment_id,
             producer_id=assignment.producer_id,
@@ -2084,7 +2112,7 @@ class ConstitutionalMesh:
             content_hash=assignment.content_hash,
             constitutional_hash=assignment.constitutional_hash,
             accepted=accepted,
-            envelopes=ordered,
+            envelope_hashes=vote_hashes,
         )
         return MeshProof(
             assignment_id=assignment.assignment_id,
@@ -2216,7 +2244,7 @@ class ConstitutionalMesh:
             cause = "malformed"
             try:
                 assignment = self._deserialize_assignment(record.assignment)
-                assignment = replace(assignment, is_recovered=True)
+                assignment = _replace_peer_assignment(assignment, is_recovered=True)
                 result = self._deserialize_result(record.result)
                 cause = "hash_tag_mismatch"
                 if not self._stored_record_is_current(record, assignment, result):
@@ -2398,7 +2426,9 @@ class ConstitutionalMesh:
             errors = list(report.errors)
             try:
                 assignment = self._deserialize_assignment(record.assignment)
-                assignment = replace(assignment, is_recovered=record.is_recovered)
+                assignment = _replace_peer_assignment(
+                    assignment, is_recovered=record.is_recovered
+                )
                 result = self._deserialize_result(record.result)
                 with self._lock:
                     if not self._stored_record_is_current(record, assignment, result):
@@ -2433,7 +2463,7 @@ class ConstitutionalMesh:
                     errors=errors,
                 )
                 durable_record = self._build_settlement_record(
-                    replace(assignment, is_recovered=True),
+                    _replace_peer_assignment(assignment, is_recovered=True),
                     result,
                 )
                 expected_durable = self._expected_durable_record(
@@ -2477,12 +2507,16 @@ class ConstitutionalMesh:
                     current_assignment = self._assignments.get(assignment.assignment_id)
                     if current_assignment is None:
                         self._put_assignment_locked(
-                            replace(assignment, is_recovered=True, content="")
+                            _replace_peer_assignment(
+                                assignment, is_recovered=True, content=""
+                            )
                         )
                         self._total_validations += 1
                     elif not current_assignment.is_recovered:
                         self._put_assignment_locked(
-                            replace(current_assignment, is_recovered=True, content="")
+                            _replace_peer_assignment(
+                                current_assignment, is_recovered=True, content=""
+                            )
                         )
                     if assignment.assignment_id not in self._final_results:
                         self._remember_final_result_locked(assignment.assignment_id, result)
@@ -2638,7 +2672,10 @@ class ConstitutionalMesh:
             "artifact_id": assignment.artifact_id,
             "content_hash": assignment.content_hash,
             "peers": list(assignment.peers),
-            "assigned_peers_hash": canonical_assigned_peers_hash(assignment.peers),
+            "assigned_peers_hash": (
+                assignment.assigned_peers_hash
+                or canonical_assigned_peers_hash(assignment.peers)
+            ),
             "assigned_peer_count": len(assignment.peers),
             "quorum": self._effective_quorum(assignment),
             "evidence_mode": self._assignment_evidence_mode(assignment),
@@ -2695,7 +2732,7 @@ class ConstitutionalMesh:
         if not isinstance(signed_data, dict):
             raise ValueError("Persisted settlement signed_assignment is invalid")
         signed_assignment = signed_assignment_from_dict(signed_data)
-        return PeerAssignment(
+        return _new_peer_assignment_with_digest(
             assignment_id=str(data["assignment_id"]),
             producer_id=str(data["producer_id"]),
             artifact_id=str(data["artifact_id"]),
@@ -2711,6 +2748,9 @@ class ConstitutionalMesh:
             quorum=quorum,
             evidence_mode=evidence_mode,
             signed_assignment=signed_assignment,
+            signed_assignment_digest_value=_signed_assignment_digest_unchecked(
+                signed_assignment
+            ),
         )
 
     @staticmethod
@@ -2838,24 +2878,51 @@ class ConstitutionalMesh:
                 raise UnauthorizedVoterError(
                     f"{voter_id} has no registered vote signing key"
                 )
-            envelope = create_vote_envelope(
-                signing_key,
-                voter_id=voter_id,
-                task_id=assignment.task_id,
-                assignment_id=assignment.assignment_id,
-                producer_id=assignment.producer_id,
-                artifact_id=assignment.artifact_id,
-                content_hash=assignment.content_hash,
-                constitutional_hash=assignment.constitutional_hash,
-                decision="approved" if approved else "denied",
-                reason=reason,
-                nonce=uuid.uuid4().hex,
-                issued_at=time.time(),
-                assigned_peers=assignment.peers,
-                quorum=self._effective_quorum(assignment),
-                evidence_mode=self._assignment_evidence_mode(assignment),
-                assignment_digest=assignment.signed_assignment_digest,
-            )
+            quorum = self._effective_quorum(assignment)
+            evidence_mode = self._assignment_evidence_mode(assignment)
+            if (
+                assignment.assigned_peers_hash
+                and assignment.signed_assignment is not None
+                and assignment.peers == assignment.signed_assignment.assigned_peers
+            ):
+                envelope = _sign_vote_envelope_prehashed(
+                    signing_key,
+                    voter_id=voter_id,
+                    task_id=assignment.task_id,
+                    assignment_id=assignment.assignment_id,
+                    producer_id=assignment.producer_id,
+                    artifact_id=assignment.artifact_id,
+                    content_hash=assignment.content_hash,
+                    constitutional_hash=assignment.constitutional_hash,
+                    decision="approved" if approved else "denied",
+                    reason=reason,
+                    nonce=uuid.uuid4().hex,
+                    issued_at=time.time(),
+                    assigned_peers_hash=assignment.assigned_peers_hash,
+                    assigned_peer_count=len(assignment.peers),
+                    quorum=quorum,
+                    evidence_mode=evidence_mode,
+                    assignment_digest=assignment.signed_assignment_digest,
+                )
+            else:
+                envelope = create_vote_envelope(
+                    signing_key,
+                    voter_id=voter_id,
+                    task_id=assignment.task_id,
+                    assignment_id=assignment.assignment_id,
+                    producer_id=assignment.producer_id,
+                    artifact_id=assignment.artifact_id,
+                    content_hash=assignment.content_hash,
+                    constitutional_hash=assignment.constitutional_hash,
+                    decision="approved" if approved else "denied",
+                    reason=reason,
+                    nonce=uuid.uuid4().hex,
+                    issued_at=time.time(),
+                    assigned_peers=assignment.peers,
+                    quorum=quorum,
+                    evidence_mode=evidence_mode,
+                    assignment_digest=assignment.signed_assignment_digest,
+                )
             if len(self._signed_envelopes_by_signature) >= 10_000:
                 raise MeshCapacityError("pending locally signed vote capacity reached")
             self._signed_envelopes_by_signature[envelope.signature] = envelope
@@ -2865,14 +2932,15 @@ class ConstitutionalMesh:
         self, assignment: PeerAssignment
     ) -> Literal["independent", "single_operator_dev"]:
         """Classify signer custody for the entire assigned electorate."""
-        locally_held = sum(
-            peer in self._agent_vote_private_keys for peer in assignment.peers
-        )
-        if locally_held > 1 and self._evidence_mode != "single_operator_dev":
-            raise ValueError(
-                "signing for multiple assigned voter identities requires explicit "
-                "evidence_mode='single_operator_dev'"
+        if self._evidence_mode != "single_operator_dev":
+            locally_held = sum(
+                peer in self._agent_vote_private_keys for peer in assignment.peers
             )
+            if locally_held > 1:
+                raise ValueError(
+                    "signing for multiple assigned voter identities requires explicit "
+                    "evidence_mode='single_operator_dev'"
+                )
         if assignment.evidence_mode is not None:
             return assignment.evidence_mode
         if self._evidence_mode == "single_operator_dev":
