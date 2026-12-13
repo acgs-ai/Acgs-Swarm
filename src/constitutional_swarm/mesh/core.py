@@ -34,7 +34,6 @@ import os
 import random
 import threading
 import time
-import uuid
 import warnings
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
@@ -128,6 +127,30 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+_urandom = os.urandom
+
+
+def _fast_uuid4_hex() -> str:
+    """Return ``uuid.uuid4().hex``-equivalent output without a UUID object.
+
+    Draws 16 bytes from the OS CSPRNG and sets the RFC 4122 version (4) and
+    variant (10xx) bits, exactly as :func:`uuid.uuid4` does.
+    """
+    raw = bytearray(_urandom(16))
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return raw.hex()
+
+
+def _fast_assignment_id() -> str:
+    """Return a 12-hex-char id equivalent to ``uuid.uuid4().hex[:12]``.
+
+    The first 6 bytes of a v4 UUID carry no version/variant bits, so they are
+    uniformly random CSPRNG output.
+    """
+    return _urandom(6).hex()
+
 
 _MAX_QUARANTINED_SETTLEMENT_IDS = 1_000
 # Per-signer bound on remembered remote vote request nonces.
@@ -732,7 +755,7 @@ class ConstitutionalMesh:
         )
 
         payload_hash = content_hash(content)
-        assignment_id = uuid.uuid4().hex[:12]
+        assignment_id = _fast_assignment_id()
         issued_at = time.time()
         effective_quorum = max(self._quorum, len(peers) // 2 + 1)
         signed_assignment = sign_assignment(
@@ -788,7 +811,7 @@ class ConstitutionalMesh:
                 raise MeshSnapshotStaleError(
                     f"Assigned peers unregistered during validation: {missing}"
                 )
-            if assignment.constitutional_hash != self.constitutional_hash:
+            if assignment.constitutional_hash != self._constitution.hash:
                 raise MeshSnapshotStaleError(
                     "constitution hash changed during validation"
                 )
@@ -820,7 +843,7 @@ class ConstitutionalMesh:
             "generation": self._state_generation,
             "rep_epoch": self._reputation_epoch[0],
             "constitution_generation": self._constitution_generation,
-            "constitution_hash": self.constitutional_hash,
+            "constitution_hash": self._constitution.hash,
             "dna_id": id(self._dna),
             "dna_hash": self._dna.hash,
             "dna_disabled": self._dna.is_disabled,
@@ -840,7 +863,7 @@ class ConstitutionalMesh:
             or snapshot.get("generation") != self._state_generation
             or snapshot.get("rep_epoch") != self._reputation_epoch[0]
             or snapshot.get("constitution_generation") != self._constitution_generation
-            or snapshot.get("constitution_hash") != self.constitutional_hash
+            or snapshot.get("constitution_hash") != self._constitution.hash
             or snapshot.get("dna_id") != id(self._dna)
             or snapshot.get("dna_hash") != self._dna.hash
             or snapshot.get("dna_disabled") != self._dna.is_disabled
@@ -1371,7 +1394,7 @@ class ConstitutionalMesh:
                 encoding=serialization.Encoding.Raw,
                 format=serialization.PublicFormat.Raw,
             ).hex()
-            nonce = uuid.uuid4().hex
+            nonce = _fast_uuid4_hex()
             timestamp = time.time()
             request_signer_public_key = self.get_request_signing_public_key()
             request_signature = self._request_signing_private_key.sign(
@@ -1656,7 +1679,7 @@ class ConstitutionalMesh:
     def _require_current_assignment_constitution(
         self, assignment: PeerAssignment
     ) -> None:
-        if assignment.constitutional_hash != self.constitutional_hash:
+        if assignment.constitutional_hash != self._constitution.hash:
             # Self-heal the rotation-gated discard if a mismatch ever arises otherwise.
             self._stale_assignments_possible = True
             raise MeshSnapshotStaleError(
@@ -1665,14 +1688,14 @@ class ConstitutionalMesh:
 
     def _constitution_fence_locked(self) -> tuple[int, str]:
         """Capture the active constitution generation and content hash."""
-        return self._constitution_generation, self.constitutional_hash
+        return self._constitution_generation, self._constitution.hash
 
     def _constitution_fence_matches_locked(self, fence: tuple[int, str]) -> bool:
         """Return whether no constitution rotation crossed an external I/O phase."""
         generation, constitutional_hash = fence
         return (
             self._constitution_generation == generation
-            and self.constitutional_hash == constitutional_hash
+            and self._constitution.hash == constitutional_hash
         )
 
     # -- Stats -------------------------------------------------------------
@@ -1707,7 +1730,7 @@ class ConstitutionalMesh:
             assignment_id
             for assignment_id, assignment in self._assignments.items()
             if not assignment.is_recovered
-            and assignment.constitutional_hash != self.constitutional_hash
+            and assignment.constitutional_hash != self._constitution.hash
         ]
         for assignment_id in stale_ids:
             self._pop_assignment_locked(assignment_id)
@@ -1765,7 +1788,7 @@ class ConstitutionalMesh:
         with self._lock:
             return {
                 "agents": len(self._agents),
-                "constitutional_hash": self.constitutional_hash,
+                "constitutional_hash": self._constitution.hash,
                 "total_validations": total_validations,
                 "settled": settled,
                 "pending": pending,
@@ -2388,7 +2411,7 @@ class ConstitutionalMesh:
             raise ValueError("Persisted settlement constitutional hash tags disagree")
         if result.proof is not None and result.proof.constitutional_hash not in tags:
             raise ValueError("Persisted settlement proof constitutional hash disagrees")
-        return assignment.constitutional_hash == self.constitutional_hash
+        return assignment.constitutional_hash == self._constitution.hash
 
     def _verified_settlement_evidence(
         self,
@@ -2972,7 +2995,7 @@ class ConstitutionalMesh:
                     constitutional_hash=assignment.constitutional_hash,
                     decision="approved" if approved else "denied",
                     reason=reason,
-                    nonce=uuid.uuid4().hex,
+                    nonce=_fast_uuid4_hex(),
                     issued_at=time.time(),
                     assigned_peers_hash=assignment.assigned_peers_hash,
                     assigned_peer_count=len(assignment.peers),
@@ -2993,7 +3016,7 @@ class ConstitutionalMesh:
                     constitutional_hash=assignment.constitutional_hash,
                     decision="approved" if approved else "denied",
                     reason=reason,
-                    nonce=uuid.uuid4().hex,
+                    nonce=_fast_uuid4_hex(),
                     issued_at=time.time(),
                     assigned_peers=assignment.peers,
                     quorum=quorum,

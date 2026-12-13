@@ -137,6 +137,20 @@ def normalize_voter_id(value: str) -> str:
     return value
 
 
+_CANONICAL_ROLES = frozenset({"voter", "assigner", "validator"})
+
+
+def _normalize_role(role: str) -> str:
+    """Return ``role.strip().casefold()`` with fast paths for exact ASCII strings."""
+    if type(role) is str:
+        if role in _CANONICAL_ROLES:
+            return role
+        if role.isascii():
+            # ASCII casefold is identical to lower().
+            return role.strip().lower()
+    return role.strip().casefold()
+
+
 def _hex(value: str, pattern: re.Pattern[str], name: str) -> str:
     if type(value) is not str or pattern.fullmatch(value) is None:
         raise ValueError(f"{name} must be canonical lowercase hex")
@@ -375,10 +389,14 @@ class FrozenVoteSignerRegistry:
     def authorize(
         self, voter_id: str, key_id: str, *, role: str = "voter"
     ) -> Ed25519PublicKey:
-        identity, role = normalize_voter_id(voter_id), role.strip().casefold()
-        _hex64(key_id, "key_id")
+        identity, role = normalize_voter_id(voter_id), _normalize_role(role)
+        if type(key_id) is not str:
+            _hex64(key_id, "key_id")
         grant = self._identities.get(identity)
+        # Grant key IDs are validated canonical SHA-256 hex, so an exact-str match
+        # implies key_id is canonical; only the miss path needs the format check.
         if grant is None or grant.key_id != key_id:
+            _hex64(key_id, "key_id")
             raise ValueError("vote signer identity and key are not authorized")
         if role not in grant.roles:
             raise ValueError(f"vote signer is not authorized for role {role!r}")
@@ -460,11 +478,13 @@ class VoteSignerRegistry:
     def authorize(
         self, voter_id: str, key_id: str, *, role: str = "voter"
     ) -> Ed25519PublicKey:
-        identity, role = normalize_voter_id(voter_id), role.strip().casefold()
-        _hex64(key_id, "key_id")
+        identity, role = normalize_voter_id(voter_id), _normalize_role(role)
+        if type(key_id) is not str:
+            _hex64(key_id, "key_id")
         with self._lock:
             grant = self._identities.get(identity)
             if grant is None or grant.key_id != key_id:
+                _hex64(key_id, "key_id")
                 raise ValueError("vote signer identity and key are not authorized")
             if role not in grant.roles:
                 raise ValueError(f"vote signer is not authorized for role {role!r}")
