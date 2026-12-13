@@ -35,6 +35,10 @@ _ENCODE_JSON_STR: Callable[[str], str] = (
     getattr(json.encoder, "c_encode_basestring", None)
     or json.encoder.encode_basestring
 )
+_CANONICAL_JSON_ENCODER = json.JSONEncoder(
+    ensure_ascii=False, allow_nan=False, separators=(",", ":")
+)
+_ROOT_JSON_ENCODER = json.JSONEncoder(separators=(",", ":"))
 _V2_FIELDS = (
     "protocol_version",
     "voter_id",
@@ -545,9 +549,7 @@ def _canonical_assigned_peers(peers: Sequence[str]) -> tuple[str, ...]:
 
 
 def _assigned_peers_hash_from_canonical(roster: tuple[str, ...]) -> str:
-    payload = json.dumps(
-        roster, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
+    payload = _CANONICAL_JSON_ENCODER.encode(roster).encode("utf-8")
     return hashlib.sha256(_ASSIGNED_PEERS_DOMAIN + payload).hexdigest()
 
 
@@ -706,12 +708,7 @@ def _canonical_signed_assignment_bytes_from_values(
     if signature is not None:
         payload["signature"] = signature
     payload["task_id"] = task_id
-    return _ASSIGNMENT_DOMAIN + json.dumps(
-        payload,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    return _ASSIGNMENT_DOMAIN + _CANONICAL_JSON_ENCODER.encode(payload).encode("utf-8")
 
 
 def _canonical_signed_assignment_bytes_unchecked(
@@ -1080,23 +1077,23 @@ def _canonical_vote_envelope_bytes_from_values(
         raise TypeError("integer envelope fields must be exact ints")
     enc = _ENCODE_JSON_STR
     digest_part = (
-        f'"assignment_digest":{enc(assignment_digest)},'
+        f'"assignment_digest":"{assignment_digest}",'
         if protocol_version == 3
         else ""
     )
-    sig_part = f'"signature":{enc(signature)},' if signature is not None else ""
+    sig_part = f'"signature":"{signature}",' if signature is not None else ""
     body = (
         f'{{"artifact_id":{enc(artifact_id)},'
         f'"assigned_peer_count":{assigned_peer_count},'
-        f'"assigned_peers_hash":{enc(assigned_peers_hash)},'
+        f'"assigned_peers_hash":"{assigned_peers_hash}",'
         f"{digest_part}"
         f'"assignment_id":{enc(assignment_id)},'
         f'"constitutional_hash":{enc(constitutional_hash)},'
         f'"content_hash":{enc(content_hash)},'
-        f'"decision":{enc(decision)},'
-        f'"evidence_mode":{enc(evidence_mode)},'
+        f'"decision":"{decision}",'
+        f'"evidence_mode":"{evidence_mode}",'
         f'"issued_at":{issued_at!r},'
-        f'"key_id":{enc(key_id)},'
+        f'"key_id":"{key_id}",'
         f'"nonce":{enc(nonce)},'
         f'"producer_id":{enc(producer_id)},'
         f'"protocol_version":{protocol_version},'
@@ -1682,8 +1679,7 @@ def compute_vote_envelope_root_from_hashes(
         "task_id": task_id,
     }
     return hashlib.sha256(
-        _ROOT_DOMAIN
-        + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        _ROOT_DOMAIN + _ROOT_JSON_ENCODER.encode(payload).encode()
     ).hexdigest()
 
 
