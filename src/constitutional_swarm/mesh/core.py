@@ -88,6 +88,7 @@ from constitutional_swarm.mesh.vote_envelope import (
     _assigned_peers_hash_from_canonical,
     _sign_vote_envelope_prehashed,
     _signed_assignment_digest_unchecked,
+    _vote_envelope_hash_unchecked,
     canonical_assigned_peers_hash,
     content_hash,
     key_id_for_public_key,
@@ -2178,7 +2179,7 @@ class ConstitutionalMesh:
         """Build a stable proof snapshot for a settled assignment."""
         envelopes = tuple(self._vote_envelopes.get(assignment.assignment_id, ()))
         ordered = tuple(sorted(envelopes, key=lambda item: (item.voter_id, item.key_id)))
-        vote_hashes = tuple(vote_envelope_hash(item) for item in ordered)
+        vote_hashes = tuple(_vote_envelope_hash_unchecked(item) for item in ordered)
         root_hash = compute_vote_envelope_root_from_hashes(
             task_id=assignment.task_id,
             assignment_id=assignment.assignment_id,
