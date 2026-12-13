@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import json.encoder
 import math
 import re
 import threading
 import unicodedata
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
 from cryptography.exceptions import InvalidSignature
@@ -29,6 +30,15 @@ _ROOT_DOMAIN = b"constitutional-swarm.vote-envelope-root.v2\x00"
 _ASSIGNED_PEERS_DOMAIN = b"constitutional-swarm.assigned-peers.v1\x00"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX128 = re.compile(r"[0-9a-f]{128}")
+_HEX_BYTES_DEL = b"0123456789abcdef"
+_ENCODE_JSON_STR: Callable[[str], str] = (
+    getattr(json.encoder, "c_encode_basestring", None)
+    or json.encoder.encode_basestring
+)
+_CANONICAL_JSON_ENCODER = json.JSONEncoder(
+    ensure_ascii=False, allow_nan=False, separators=(",", ":")
+)
+_ROOT_JSON_ENCODER = json.JSONEncoder(separators=(",", ":"))
 _V2_FIELDS = (
     "protocol_version",
     "voter_id",
@@ -113,6 +123,11 @@ class VoteEnvelope:
 def normalize_voter_id(value: str) -> str:
     if type(value) is not str:
         raise TypeError("voter_id must be a string")
+    if value.isascii():
+        out = value.strip().lower()
+        if not out:
+            raise ValueError("voter_id must not be empty after normalization")
+        return out
     value = unicodedata.normalize("NFKC", value)
     value = (
         "".join(c for c in value if unicodedata.category(c) != "Cf").strip().casefold()
@@ -122,8 +137,44 @@ def normalize_voter_id(value: str) -> str:
     return value
 
 
+_CANONICAL_ROLES = frozenset({"voter", "assigner", "validator"})
+
+
+def _normalize_role(role: str) -> str:
+    """Return ``role.strip().casefold()`` with fast paths for exact ASCII strings."""
+    if type(role) is str:
+        if role in _CANONICAL_ROLES:
+            return role
+        if role.isascii():
+            # ASCII casefold is identical to lower().
+            return role.strip().lower()
+    return role.strip().casefold()
+
+
 def _hex(value: str, pattern: re.Pattern[str], name: str) -> str:
     if type(value) is not str or pattern.fullmatch(value) is None:
+        raise ValueError(f"{name} must be canonical lowercase hex")
+    return value
+
+
+def _hex64(value: str, name: str) -> str:
+    if (
+        type(value) is not str
+        or len(value) != 64
+        or not value.isascii()
+        or bool(value.encode("ascii").translate(None, _HEX_BYTES_DEL))
+    ):
+        raise ValueError(f"{name} must be canonical lowercase hex")
+    return value
+
+
+def _hex128(value: str, name: str) -> str:
+    if (
+        type(value) is not str
+        or len(value) != 128
+        or not value.isascii()
+        or bool(value.encode("ascii").translate(None, _HEX_BYTES_DEL))
+    ):
         raise ValueError(f"{name} must be canonical lowercase hex")
     return value
 
@@ -135,7 +186,7 @@ def _public(value: Ed25519PublicKey | bytes | str) -> Ed25519PublicKey:
             serialization.PublicFormat.Raw,
         )
     elif isinstance(value, str):
-        raw = bytes.fromhex(_hex(str.__str__(value), _HEX64, "public key"))
+        raw = bytes.fromhex(_hex64(str.__str__(value), "public key"))
     else:
         raw = value
     if not isinstance(raw, bytes):
@@ -146,11 +197,18 @@ def _public(value: Ed25519PublicKey | bytes | str) -> Ed25519PublicKey:
         raise ValueError("public key must contain exactly 32 Ed25519 bytes") from exc
 
 
+# Exact runtime class of keys built by ``Ed25519PublicKey.from_public_bytes`` (the
+# abstract ``Ed25519PublicKey`` is never the concrete ``type()`` of a real key).
+_CONCRETE_ED25519_PUBLIC_KEY: type[Ed25519PublicKey] = type(
+    Ed25519PrivateKey.from_private_bytes(bytes(32)).public_key()
+)
+
+
 def _private(value: Ed25519PrivateKey | bytes | str) -> Ed25519PrivateKey:
     if isinstance(value, Ed25519PrivateKey):
         return value
     raw = (
-        bytes.fromhex(_hex(value, _HEX64, "private key"))
+        bytes.fromhex(_hex64(value, "private key"))
         if isinstance(value, str)
         else value
     )
@@ -338,10 +396,14 @@ class FrozenVoteSignerRegistry:
     def authorize(
         self, voter_id: str, key_id: str, *, role: str = "voter"
     ) -> Ed25519PublicKey:
-        identity, role = normalize_voter_id(voter_id), role.strip().casefold()
-        _hex(key_id, _HEX64, "key_id")
+        identity, role = normalize_voter_id(voter_id), _normalize_role(role)
+        if type(key_id) is not str:
+            _hex64(key_id, "key_id")
         grant = self._identities.get(identity)
+        # Grant key IDs are validated canonical SHA-256 hex, so an exact-str match
+        # implies key_id is canonical; only the miss path needs the format check.
         if grant is None or grant.key_id != key_id:
+            _hex64(key_id, "key_id")
             raise ValueError("vote signer identity and key are not authorized")
         if role not in grant.roles:
             raise ValueError(f"vote signer is not authorized for role {role!r}")
@@ -423,11 +485,13 @@ class VoteSignerRegistry:
     def authorize(
         self, voter_id: str, key_id: str, *, role: str = "voter"
     ) -> Ed25519PublicKey:
-        identity, role = normalize_voter_id(voter_id), role.strip().casefold()
-        _hex(key_id, _HEX64, "key_id")
+        identity, role = normalize_voter_id(voter_id), _normalize_role(role)
+        if type(key_id) is not str:
+            _hex64(key_id, "key_id")
         with self._lock:
             grant = self._identities.get(identity)
             if grant is None or grant.key_id != key_id:
+                _hex64(key_id, "key_id")
                 raise ValueError("vote signer identity and key are not authorized")
             if role not in grant.roles:
                 raise ValueError(f"vote signer is not authorized for role {role!r}")
@@ -513,13 +577,49 @@ def _canonical_assigned_peers(peers: Sequence[str]) -> tuple[str, ...]:
     return tuple(sorted(normalized))
 
 
+def _assigned_peers_hash_from_canonical(roster: tuple[str, ...]) -> str:
+    payload = _CANONICAL_JSON_ENCODER.encode(roster).encode("utf-8")
+    return hashlib.sha256(_ASSIGNED_PEERS_DOMAIN + payload).hexdigest()
+
+
 def canonical_assigned_peers_hash(peers: Sequence[str]) -> str:
     """Hash a canonical sorted validator roster for signed electorate binding."""
-    roster = _canonical_assigned_peers(peers)
-    payload = json.dumps(
-        roster, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
-    return hashlib.sha256(_ASSIGNED_PEERS_DOMAIN + payload).hexdigest()
+    return _assigned_peers_hash_from_canonical(_canonical_assigned_peers(peers))
+
+
+def _new_signed_assignment(
+    *,
+    protocol_version: int,
+    task_id: str,
+    assignment_id: str,
+    assigner_id: str,
+    key_id: str,
+    producer_id: str,
+    artifact_id: str,
+    content_hash: str,
+    constitutional_hash: str,
+    assigned_peers: tuple[str, ...],
+    quorum: int,
+    selection_seed: str,
+    issued_at: float,
+    signature: str,
+) -> SignedAssignment:
+    item = object.__new__(SignedAssignment)
+    object.__setattr__(item, "protocol_version", protocol_version)
+    object.__setattr__(item, "task_id", task_id)
+    object.__setattr__(item, "assignment_id", assignment_id)
+    object.__setattr__(item, "assigner_id", assigner_id)
+    object.__setattr__(item, "key_id", key_id)
+    object.__setattr__(item, "producer_id", producer_id)
+    object.__setattr__(item, "artifact_id", artifact_id)
+    object.__setattr__(item, "content_hash", content_hash)
+    object.__setattr__(item, "constitutional_hash", constitutional_hash)
+    object.__setattr__(item, "assigned_peers", assigned_peers)
+    object.__setattr__(item, "quorum", quorum)
+    object.__setattr__(item, "selection_seed", selection_seed)
+    object.__setattr__(item, "issued_at", issued_at)
+    object.__setattr__(item, "signature", signature)
+    return item
 
 
 def _validate_assignment(item: object) -> SignedAssignment:
@@ -529,13 +629,21 @@ def _validate_assignment(item: object) -> SignedAssignment:
         raise ValueError("unsupported signed assignment protocol version")
     if item.assigner_id != normalize_voter_id(item.assigner_id):
         raise ValueError("assigner_id must use its canonical normalized form")
-    _hex(item.key_id, _HEX64, "key_id")
-    for name in (
-        "task_id", "assignment_id", "producer_id", "artifact_id", "content_hash",
-        "constitutional_hash", "selection_seed",
-    ):
-        if not isinstance(getattr(item, name), str) or not getattr(item, name):
-            raise ValueError(f"{name} must be a non-empty string")
+    _hex64(item.key_id, "key_id")
+    if not isinstance(item.task_id, str) or not item.task_id:
+        raise ValueError("task_id must be a non-empty string")
+    if not isinstance(item.assignment_id, str) or not item.assignment_id:
+        raise ValueError("assignment_id must be a non-empty string")
+    if not isinstance(item.producer_id, str) or not item.producer_id:
+        raise ValueError("producer_id must be a non-empty string")
+    if not isinstance(item.artifact_id, str) or not item.artifact_id:
+        raise ValueError("artifact_id must be a non-empty string")
+    if not isinstance(item.content_hash, str) or not item.content_hash:
+        raise ValueError("content_hash must be a non-empty string")
+    if not isinstance(item.constitutional_hash, str) or not item.constitutional_hash:
+        raise ValueError("constitutional_hash must be a non-empty string")
+    if not isinstance(item.selection_seed, str) or not item.selection_seed:
+        raise ValueError("selection_seed must be a non-empty string")
     canonical_peers = _canonical_assigned_peers(item.assigned_peers)
     if item.assigned_peers != canonical_peers:
         raise ValueError("assigned_peers must be normalized and sorted")
@@ -551,15 +659,32 @@ def _validate_assignment(item: object) -> SignedAssignment:
         raise ValueError("quorum must be a strict majority of assigned_peers")
     if type(item.issued_at) is not float or not math.isfinite(item.issued_at):
         raise ValueError("issued_at must be a finite float")
-    _hex(item.signature, _HEX128, "signature")
+    _hex128(item.signature, "signature")
     return item
+
+
+def _signed_assignment_dict_unchecked(item: SignedAssignment) -> dict[str, object]:
+    return {
+        "protocol_version": item.protocol_version,
+        "task_id": item.task_id,
+        "assignment_id": item.assignment_id,
+        "assigner_id": item.assigner_id,
+        "key_id": item.key_id,
+        "producer_id": item.producer_id,
+        "artifact_id": item.artifact_id,
+        "content_hash": item.content_hash,
+        "constitutional_hash": item.constitutional_hash,
+        "assigned_peers": list(item.assigned_peers),
+        "quorum": item.quorum,
+        "selection_seed": item.selection_seed,
+        "issued_at": item.issued_at,
+        "signature": item.signature,
+    }
 
 
 def signed_assignment_to_dict(item: SignedAssignment) -> dict[str, object]:
     _validate_assignment(item)
-    result = {name: getattr(item, name) for name in _ASSIGNMENT_FIELDS}
-    result["assigned_peers"] = list(item.assigned_peers)
-    return result
+    return _signed_assignment_dict_unchecked(item)
 
 
 def signed_assignment_from_dict(data: Mapping[str, object]) -> SignedAssignment:
@@ -575,19 +700,84 @@ def signed_assignment_from_dict(data: Mapping[str, object]) -> SignedAssignment:
             raise TypeError(f"{name} must be a string")
     if type(values["protocol_version"]) is not int or type(values["quorum"]) is not int or type(values["issued_at"]) is not float:
         raise TypeError("invalid signed assignment scalar type")
-    return _validate_assignment(SignedAssignment(**values))
+    return SignedAssignment(**values)
+
+
+def _canonical_signed_assignment_bytes_from_values(
+    *,
+    protocol_version: int,
+    task_id: str,
+    assignment_id: str,
+    assigner_id: str,
+    key_id: str,
+    producer_id: str,
+    artifact_id: str,
+    content_hash: str,
+    constitutional_hash: str,
+    assigned_peers: list[str],
+    quorum: int,
+    selection_seed: str,
+    issued_at: float,
+    signature: str | None = None,
+) -> bytes:
+    payload: dict[str, object] = {
+        "artifact_id": artifact_id,
+        "assigned_peers": assigned_peers,
+        "assigner_id": assigner_id,
+        "assignment_id": assignment_id,
+        "constitutional_hash": constitutional_hash,
+        "content_hash": content_hash,
+        "issued_at": issued_at,
+        "key_id": key_id,
+        "producer_id": producer_id,
+        "protocol_version": protocol_version,
+        "quorum": quorum,
+        "selection_seed": selection_seed,
+    }
+    if signature is not None:
+        payload["signature"] = signature
+    payload["task_id"] = task_id
+    return _ASSIGNMENT_DOMAIN + _CANONICAL_JSON_ENCODER.encode(payload).encode("utf-8")
+
+
+def _canonical_signed_assignment_bytes_unchecked(
+    item: SignedAssignment, *, include_signature: bool = False
+) -> bytes:
+    return _canonical_signed_assignment_bytes_from_values(
+        protocol_version=item.protocol_version,
+        task_id=item.task_id,
+        assignment_id=item.assignment_id,
+        assigner_id=item.assigner_id,
+        key_id=item.key_id,
+        producer_id=item.producer_id,
+        artifact_id=item.artifact_id,
+        content_hash=item.content_hash,
+        constitutional_hash=item.constitutional_hash,
+        assigned_peers=list(item.assigned_peers),
+        quorum=item.quorum,
+        selection_seed=item.selection_seed,
+        issued_at=item.issued_at,
+        signature=item.signature if include_signature else None,
+    )
 
 
 def canonical_signed_assignment_bytes(item: SignedAssignment, *, include_signature: bool = False) -> bytes:
-    payload = signed_assignment_to_dict(item)
-    if not include_signature:
-        payload.pop("signature")
-    return _ASSIGNMENT_DOMAIN + json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    _validate_assignment(item)
+    return _canonical_signed_assignment_bytes_unchecked(
+        item, include_signature=include_signature
+    )
+
+
+def _signed_assignment_digest_unchecked(item: SignedAssignment) -> str:
+    return hashlib.sha256(
+        _ASSIGNMENT_DIGEST_DOMAIN
+        + _canonical_signed_assignment_bytes_unchecked(item, include_signature=True)
+    ).hexdigest()
 
 
 def signed_assignment_digest(assignment: SignedAssignment | Mapping[str, object]) -> str:
     item = signed_assignment_from_dict(assignment) if isinstance(assignment, Mapping) else _validate_assignment(assignment)
-    return hashlib.sha256(_ASSIGNMENT_DIGEST_DOMAIN + canonical_signed_assignment_bytes(item, include_signature=True)).hexdigest()
+    return _signed_assignment_digest_unchecked(item)
 
 
 def sign_assignment(
@@ -596,20 +786,72 @@ def sign_assignment(
     content_hash: str, constitutional_hash: str, assigned_peers: Sequence[str],
     quorum: int, selection_seed: str, issued_at: float, key_id: str | None = None,
     protocol_version: int = SIGNED_ASSIGNMENT_PROTOCOL_VERSION,
+    _derived_key_id: str | None = None,
 ) -> SignedAssignment:
     key = _private(private_key)
-    derived = key_id_for_public_key(key.public_key())
-    if key_id is not None and _hex(key_id, _HEX64, "key_id") != derived:
-        raise ValueError("key_id does not match the assignment signing key")
-    unsigned = SignedAssignment(
-        protocol_version, task_id, assignment_id, normalize_voter_id(assigner_id),
-        derived, normalize_voter_id(producer_id), artifact_id, content_hash, constitutional_hash,
-        _canonical_assigned_peers(assigned_peers), quorum, selection_seed, issued_at,
-        "0" * 128,
+    derived = (
+        key_id_for_public_key(key.public_key())
+        if _derived_key_id is None
+        else _derived_key_id
     )
-    return replace(
-        unsigned,
-        signature=key.sign(canonical_signed_assignment_bytes(unsigned)).hex(),
+    if key_id is not None and _hex64(key_id, "key_id") != derived:
+        raise ValueError("key_id does not match the assignment signing key")
+    norm_assigner_id = normalize_voter_id(assigner_id)
+    norm_producer_id = normalize_voter_id(producer_id)
+    canonical_peers = _canonical_assigned_peers(assigned_peers)
+    if type(protocol_version) is not int or protocol_version != 1:
+        raise ValueError("unsupported signed assignment protocol version")
+    for name, value in (
+        ("task_id", task_id),
+        ("assignment_id", assignment_id),
+        ("artifact_id", artifact_id),
+        ("content_hash", content_hash),
+        ("constitutional_hash", constitutional_hash),
+        ("selection_seed", selection_seed),
+    ):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{name} must be a non-empty string")
+    if norm_producer_id in canonical_peers:
+        raise ValueError("producer_id must not be included in assigned_peers")
+    if norm_assigner_id in canonical_peers:
+        raise ValueError("assigner_id must not be included in assigned_peers")
+    if type(quorum) is not int or not 1 <= quorum <= len(canonical_peers):
+        raise ValueError("quorum must be within the assigned electorate")
+    if quorum <= len(canonical_peers) // 2:
+        raise ValueError("quorum must be a strict majority of assigned_peers")
+    if type(issued_at) is not float or not math.isfinite(issued_at):
+        raise ValueError("issued_at must be a finite float")
+    signing_bytes = _canonical_signed_assignment_bytes_from_values(
+        protocol_version=protocol_version,
+        task_id=task_id,
+        assignment_id=assignment_id,
+        assigner_id=norm_assigner_id,
+        key_id=derived,
+        producer_id=norm_producer_id,
+        artifact_id=artifact_id,
+        content_hash=content_hash,
+        constitutional_hash=constitutional_hash,
+        assigned_peers=list(canonical_peers),
+        quorum=quorum,
+        selection_seed=selection_seed,
+        issued_at=issued_at,
+    )
+    signature = key.sign(signing_bytes).hex()
+    return _new_signed_assignment(
+        protocol_version=protocol_version,
+        task_id=task_id,
+        assignment_id=assignment_id,
+        assigner_id=norm_assigner_id,
+        key_id=derived,
+        producer_id=norm_producer_id,
+        artifact_id=artifact_id,
+        content_hash=content_hash,
+        constitutional_hash=constitutional_hash,
+        assigned_peers=canonical_peers,
+        quorum=quorum,
+        selection_seed=selection_seed,
+        issued_at=issued_at,
+        signature=signature,
     )
 
 
@@ -643,6 +885,25 @@ def _producer_key_matches(
     ) == _raw_public_bytes(assigner_key)
 
 
+def _authorized_public(
+    registry: VoteSignerRegistryView, key: Ed25519PublicKey
+) -> Ed25519PublicKey:
+    """Return a detached verification key for a registry-authorized signer.
+
+    The built-in registries only ever store keys produced by ``_public`` (rebuilt
+    from raw bytes), so when the registry is an exact built-in type and the key is
+    the exact concrete backend type, a second raw-bytes rebuild is redundant. Any
+    other registry or key type (subclasses, duck-typed views, proxies) is still
+    rebuilt fail-closed through ``_public``.
+    """
+    registry_type = type(registry)
+    if (
+        registry_type is VoteSignerRegistry or registry_type is FrozenVoteSignerRegistry
+    ) and type(key) is _CONCRETE_ED25519_PUBLIC_KEY:
+        return key
+    return _public(key)
+
+
 def _verify_signed_assignment(
     assignment: SignedAssignment | Mapping[str, object], registry: VoteSignerRegistryView,
     *, task_id: str, assignment_id: str, producer_id: str, artifact_id: str,
@@ -655,27 +916,37 @@ def _verify_signed_assignment(
         expected_assigner_id
     ):
         raise ValueError("signed assignment assigner identity does not match the pinned assigner")
-    if expected_assigner_key_id is not None and item.key_id != _hex(
-        expected_assigner_key_id, _HEX64, "expected_assigner_key_id"
+    if expected_assigner_key_id is not None and item.key_id != _hex64(
+        expected_assigner_key_id, "expected_assigner_key_id"
     ):
         raise ValueError("signed assignment assigner key does not match the pinned assigner key")
     registry.validate_trust_root()
-    key = _public(registry.authorize(item.assigner_id, item.key_id, role="assigner"))
+    key = _authorized_public(
+        registry, registry.authorize(item.assigner_id, item.key_id, role="assigner")
+    )
     if item.assigner_id == normalize_voter_id(item.producer_id):
         raise ValueError(
             "signed assignment assigner identity must differ from producer identity"
         )
     if _producer_key_matches(registry, item.producer_id, key):
         raise ValueError("signed assignment assigner and producer keys must differ")
-    for name, expected in {
-        "task_id": task_id, "assignment_id": assignment_id, "producer_id": producer_id,
-        "artifact_id": artifact_id, "content_hash": content_hash,
-        "constitutional_hash": constitutional_hash,
-    }.items():
-        if getattr(item, name) != expected:
-            raise ValueError(f"signed assignment {name} binding does not match")
+    if item.task_id != task_id:
+        raise ValueError("signed assignment task_id binding does not match")
+    if item.assignment_id != assignment_id:
+        raise ValueError("signed assignment assignment_id binding does not match")
+    if item.producer_id != producer_id:
+        raise ValueError("signed assignment producer_id binding does not match")
+    if item.artifact_id != artifact_id:
+        raise ValueError("signed assignment artifact_id binding does not match")
+    if item.content_hash != content_hash:
+        raise ValueError("signed assignment content_hash binding does not match")
+    if item.constitutional_hash != constitutional_hash:
+        raise ValueError("signed assignment constitutional_hash binding does not match")
     try:
-        key.verify(bytes.fromhex(item.signature), canonical_signed_assignment_bytes(item))
+        key.verify(
+            bytes.fromhex(item.signature),
+            _canonical_signed_assignment_bytes_unchecked(item),
+        )
     except (InvalidSignature, ValueError) as exc:
         raise ValueError("signed assignment signature is invalid") from exc
     return item, key
@@ -686,8 +957,8 @@ def _validate(item: VoteEnvelope) -> VoteEnvelope:
         raise ValueError("unsupported vote envelope protocol version")
     if item.voter_id != normalize_voter_id(item.voter_id):
         raise ValueError("voter_id must use its canonical normalized form")
-    _hex(item.key_id, _HEX64, "key_id")
-    _hex(item.assigned_peers_hash, _HEX64, "assigned_peers_hash")
+    _hex64(item.key_id, "key_id")
+    _hex64(item.assigned_peers_hash, "assigned_peers_hash")
     if type(item.assigned_peer_count) is not int or item.assigned_peer_count < 1:
         raise ValueError("assigned_peer_count must be a positive integer")
     if type(item.quorum) is not int or not 1 <= item.quorum <= item.assigned_peer_count:
@@ -696,35 +967,108 @@ def _validate(item: VoteEnvelope) -> VoteEnvelope:
         raise ValueError("quorum must be a strict majority of assigned_peer_count")
     if item.evidence_mode not in {"independent", "single_operator_dev"}:
         raise ValueError("invalid vote envelope evidence_mode")
-    for name in (
-        "task_id",
-        "assignment_id",
-        "producer_id",
-        "artifact_id",
-        "content_hash",
-        "constitutional_hash",
-        "nonce",
-    ):
-        if not isinstance(getattr(item, name), str) or not getattr(item, name):
-            raise ValueError(f"{name} must be a non-empty string")
+    if not isinstance(item.task_id, str) or not item.task_id:
+        raise ValueError("task_id must be a non-empty string")
+    if not isinstance(item.assignment_id, str) or not item.assignment_id:
+        raise ValueError("assignment_id must be a non-empty string")
+    if not isinstance(item.producer_id, str) or not item.producer_id:
+        raise ValueError("producer_id must be a non-empty string")
+    if not isinstance(item.artifact_id, str) or not item.artifact_id:
+        raise ValueError("artifact_id must be a non-empty string")
+    if not isinstance(item.content_hash, str) or not item.content_hash:
+        raise ValueError("content_hash must be a non-empty string")
+    if not isinstance(item.constitutional_hash, str) or not item.constitutional_hash:
+        raise ValueError("constitutional_hash must be a non-empty string")
+    if not isinstance(item.nonce, str) or not item.nonce:
+        raise ValueError("nonce must be a non-empty string")
     if item.decision not in {"approved", "denied"}:
         raise ValueError("invalid decision")
     if not isinstance(item.reason, str):
         raise TypeError("reason must be a string")
     if type(item.issued_at) is not float or not math.isfinite(item.issued_at):
         raise ValueError("issued_at must be a finite float")
-    _hex(item.signature, _HEX128, "signature")
+    _hex128(item.signature, "signature")
     if item.protocol_version == 3:
-        _hex(item.assignment_digest, _HEX64, "assignment_digest")
+        _hex64(item.assignment_digest, "assignment_digest")
     elif item.assignment_digest:
         raise ValueError("legacy vote envelope must not contain assignment_digest")
     return item
 
 
+def _new_vote_envelope(
+    *,
+    protocol_version: int,
+    voter_id: str,
+    key_id: str,
+    task_id: str,
+    assignment_id: str,
+    producer_id: str,
+    artifact_id: str,
+    content_hash: str,
+    constitutional_hash: str,
+    assigned_peers_hash: str,
+    assigned_peer_count: int,
+    quorum: int,
+    evidence_mode: Literal["independent", "single_operator_dev"],
+    decision: Literal["approved", "denied"],
+    reason: str,
+    nonce: str,
+    issued_at: float,
+    signature: str,
+    assignment_digest: str,
+) -> VoteEnvelope:
+    item = object.__new__(VoteEnvelope)
+    object.__setattr__(item, "protocol_version", protocol_version)
+    object.__setattr__(item, "voter_id", voter_id)
+    object.__setattr__(item, "key_id", key_id)
+    object.__setattr__(item, "task_id", task_id)
+    object.__setattr__(item, "assignment_id", assignment_id)
+    object.__setattr__(item, "producer_id", producer_id)
+    object.__setattr__(item, "artifact_id", artifact_id)
+    object.__setattr__(item, "content_hash", content_hash)
+    object.__setattr__(item, "constitutional_hash", constitutional_hash)
+    object.__setattr__(item, "assigned_peers_hash", assigned_peers_hash)
+    object.__setattr__(item, "assigned_peer_count", assigned_peer_count)
+    object.__setattr__(item, "quorum", quorum)
+    object.__setattr__(item, "evidence_mode", evidence_mode)
+    object.__setattr__(item, "decision", decision)
+    object.__setattr__(item, "reason", reason)
+    object.__setattr__(item, "nonce", nonce)
+    object.__setattr__(item, "issued_at", issued_at)
+    object.__setattr__(item, "signature", signature)
+    object.__setattr__(item, "assignment_digest", assignment_digest)
+    return item
+
+
+def _vote_envelope_dict_unchecked(item: VoteEnvelope) -> dict[str, object]:
+    result: dict[str, object] = {
+        "protocol_version": item.protocol_version,
+        "voter_id": item.voter_id,
+        "key_id": item.key_id,
+        "task_id": item.task_id,
+        "assignment_id": item.assignment_id,
+        "producer_id": item.producer_id,
+        "artifact_id": item.artifact_id,
+        "content_hash": item.content_hash,
+        "constitutional_hash": item.constitutional_hash,
+        "assigned_peers_hash": item.assigned_peers_hash,
+        "assigned_peer_count": item.assigned_peer_count,
+        "quorum": item.quorum,
+        "evidence_mode": item.evidence_mode,
+        "decision": item.decision,
+        "reason": item.reason,
+        "nonce": item.nonce,
+        "issued_at": item.issued_at,
+    }
+    if item.protocol_version == 3:
+        result["assignment_digest"] = item.assignment_digest
+    result["signature"] = item.signature
+    return result
+
+
 def vote_envelope_to_dict(item: VoteEnvelope) -> dict[str, object]:
     _validate(item)
-    fields = _V3_FIELDS if item.protocol_version == 3 else _V2_FIELDS
-    return {name: getattr(item, name) for name in fields}
+    return _vote_envelope_dict_unchecked(item)
 
 
 def vote_envelope_from_dict(data: Mapping[str, object]) -> VoteEnvelope:
@@ -748,24 +1092,211 @@ def vote_envelope_from_dict(data: Mapping[str, object]) -> VoteEnvelope:
         or type(values["quorum"]) is not int
     ):
         raise TypeError("invalid vote envelope scalar type")
-    return _validate(VoteEnvelope(**values))
+    return VoteEnvelope(**values)
+
+
+def _canonical_vote_envelope_bytes_from_values(
+    *,
+    protocol_version: int,
+    voter_id: str,
+    key_id: str,
+    task_id: str,
+    assignment_id: str,
+    producer_id: str,
+    artifact_id: str,
+    content_hash: str,
+    constitutional_hash: str,
+    assigned_peers_hash: str,
+    assigned_peer_count: int,
+    quorum: int,
+    evidence_mode: Literal["independent", "single_operator_dev"],
+    decision: Literal["approved", "denied"],
+    reason: str,
+    nonce: str,
+    issued_at: float,
+    assignment_digest: str,
+    signature: str | None = None,
+) -> bytes:
+    if type(issued_at) is not float or not math.isfinite(issued_at):
+        raise ValueError("Out of range float values are not JSON compliant")
+    if (
+        type(protocol_version) is not int
+        or type(assigned_peer_count) is not int
+        or type(quorum) is not int
+    ):
+        raise TypeError("integer envelope fields must be exact ints")
+    enc = _ENCODE_JSON_STR
+    digest_part = (
+        f'"assignment_digest":"{assignment_digest}",'
+        if protocol_version == 3
+        else ""
+    )
+    sig_part = f'"signature":"{signature}",' if signature is not None else ""
+    body = (
+        f'{{"artifact_id":{enc(artifact_id)},'
+        f'"assigned_peer_count":{assigned_peer_count},'
+        f'"assigned_peers_hash":"{assigned_peers_hash}",'
+        f"{digest_part}"
+        f'"assignment_id":{enc(assignment_id)},'
+        f'"constitutional_hash":{enc(constitutional_hash)},'
+        f'"content_hash":{enc(content_hash)},'
+        f'"decision":{enc(decision)},'
+        f'"evidence_mode":{enc(evidence_mode)},'
+        f'"issued_at":{issued_at!r},'
+        f'"key_id":"{key_id}",'
+        f'"nonce":{enc(nonce)},'
+        f'"producer_id":{enc(producer_id)},'
+        f'"protocol_version":{protocol_version},'
+        f'"quorum":{quorum},'
+        f'"reason":{enc(reason)},'
+        f"{sig_part}"
+        f'"task_id":{enc(task_id)},'
+        f'"voter_id":{enc(voter_id)}}}'
+    )
+    domain = _VOTE_DOMAIN_V3 if protocol_version == 3 else _VOTE_DOMAIN_V2
+    return domain + body.encode()
+
+
+def _canonical_vote_envelope_bytes_unchecked(
+    item: VoteEnvelope, *, include_signature: bool = False
+) -> bytes:
+    return _canonical_vote_envelope_bytes_from_values(
+        protocol_version=item.protocol_version,
+        voter_id=item.voter_id,
+        key_id=item.key_id,
+        task_id=item.task_id,
+        assignment_id=item.assignment_id,
+        producer_id=item.producer_id,
+        artifact_id=item.artifact_id,
+        content_hash=item.content_hash,
+        constitutional_hash=item.constitutional_hash,
+        assigned_peers_hash=item.assigned_peers_hash,
+        assigned_peer_count=item.assigned_peer_count,
+        quorum=item.quorum,
+        evidence_mode=item.evidence_mode,
+        decision=item.decision,
+        reason=item.reason,
+        nonce=item.nonce,
+        issued_at=item.issued_at,
+        assignment_digest=item.assignment_digest,
+        signature=item.signature if include_signature else None,
+    )
 
 
 def canonical_vote_envelope_bytes(
     item: VoteEnvelope, *, include_signature: bool = False
 ) -> bytes:
-    payload = vote_envelope_to_dict(item)
-    if not include_signature:
-        payload.pop("signature")
-    return (
-        (_VOTE_DOMAIN_V3 if item.protocol_version == 3 else _VOTE_DOMAIN_V2)
-        + json.dumps(
-            payload,
-            sort_keys=True,
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-        ).encode()
+    _validate(item)
+    return _canonical_vote_envelope_bytes_unchecked(
+        item, include_signature=include_signature
+    )
+
+
+def _sign_vote_envelope_prehashed(
+    private_key: Ed25519PrivateKey | bytes | str,
+    *,
+    voter_id: str,
+    task_id: str,
+    assignment_id: str,
+    producer_id: str,
+    artifact_id: str,
+    content_hash: str,
+    constitutional_hash: str,
+    decision: Literal["approved", "denied"],
+    reason: str,
+    nonce: str,
+    issued_at: float,
+    assigned_peers_hash: str,
+    assigned_peer_count: int,
+    quorum: int,
+    evidence_mode: Literal["independent", "single_operator_dev"] = "independent",
+    assignment_digest: str = "",
+    key_id: str | None = None,
+    protocol_version: int = VOTE_ENVELOPE_PROTOCOL_VERSION,
+    _derived_key_id: str | None = None,
+) -> VoteEnvelope:
+    key = _private(private_key)
+    derived = (
+        key_id_for_public_key(key.public_key())
+        if _derived_key_id is None
+        else _derived_key_id
+    )
+    if key_id is not None and _hex64(key_id, "key_id") != derived:
+        raise ValueError("key_id does not match the signing key")
+    if type(protocol_version) is not int or protocol_version not in {2, 3}:
+        raise ValueError("unsupported vote envelope protocol version")
+    norm_voter_id = normalize_voter_id(voter_id)
+    _hex64(assigned_peers_hash, "assigned_peers_hash")
+    if type(assigned_peer_count) is not int or assigned_peer_count < 1:
+        raise ValueError("assigned_peer_count must be a positive integer")
+    if type(quorum) is not int or not 1 <= quorum <= assigned_peer_count:
+        raise ValueError("quorum must be within the assigned electorate")
+    if quorum <= assigned_peer_count // 2:
+        raise ValueError("quorum must be a strict majority of assigned_peer_count")
+    if evidence_mode not in {"independent", "single_operator_dev"}:
+        raise ValueError("invalid vote envelope evidence_mode")
+    for name, value in (
+        ("task_id", task_id),
+        ("assignment_id", assignment_id),
+        ("producer_id", producer_id),
+        ("artifact_id", artifact_id),
+        ("content_hash", content_hash),
+        ("constitutional_hash", constitutional_hash),
+        ("nonce", nonce),
+    ):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{name} must be a non-empty string")
+    if decision not in {"approved", "denied"}:
+        raise ValueError("invalid decision")
+    if not isinstance(reason, str):
+        raise TypeError("reason must be a string")
+    if type(issued_at) is not float or not math.isfinite(issued_at):
+        raise ValueError("issued_at must be a finite float")
+    if protocol_version == 3:
+        _hex64(assignment_digest, "assignment_digest")
+    elif assignment_digest:
+        raise ValueError("legacy vote envelope must not contain assignment_digest")
+    signing_bytes = _canonical_vote_envelope_bytes_from_values(
+        protocol_version=protocol_version,
+        voter_id=norm_voter_id,
+        key_id=derived,
+        task_id=task_id,
+        assignment_id=assignment_id,
+        producer_id=producer_id,
+        artifact_id=artifact_id,
+        content_hash=content_hash,
+        constitutional_hash=constitutional_hash,
+        assigned_peers_hash=assigned_peers_hash,
+        assigned_peer_count=assigned_peer_count,
+        quorum=quorum,
+        evidence_mode=evidence_mode,
+        decision=decision,
+        reason=reason,
+        nonce=nonce,
+        issued_at=issued_at,
+        assignment_digest=assignment_digest,
+    )
+    signature = key.sign(signing_bytes).hex()
+    return _new_vote_envelope(
+        protocol_version=protocol_version,
+        voter_id=norm_voter_id,
+        key_id=derived,
+        task_id=task_id,
+        assignment_id=assignment_id,
+        producer_id=producer_id,
+        artifact_id=artifact_id,
+        content_hash=content_hash,
+        constitutional_hash=constitutional_hash,
+        assigned_peers_hash=assigned_peers_hash,
+        assigned_peer_count=assigned_peer_count,
+        quorum=quorum,
+        evidence_mode=evidence_mode,
+        decision=decision,
+        reason=reason,
+        nonce=nonce,
+        issued_at=issued_at,
+        signature=signature,
+        assignment_digest=assignment_digest,
     )
 
 
@@ -792,51 +1323,30 @@ def sign_vote_envelope(
 ) -> VoteEnvelope:
     key = _private(private_key)
     derived = key_id_for_public_key(key.public_key())
-    if key_id is not None and _hex(key_id, _HEX64, "key_id") != derived:
+    if key_id is not None and _hex64(key_id, "key_id") != derived:
         raise ValueError("key_id does not match the signing key")
     roster = _canonical_assigned_peers(assigned_peers)
-    unsigned = VoteEnvelope(
-        protocol_version,
-        normalize_voter_id(voter_id),
-        derived,
-        task_id,
-        assignment_id,
-        producer_id,
-        artifact_id,
-        content_hash,
-        constitutional_hash,
-        canonical_assigned_peers_hash(roster),
-        len(roster),
-        quorum,
-        evidence_mode,
-        decision,
-        reason,
-        nonce,
-        issued_at,
-        "0" * 128,
-        assignment_digest,
-    )
-    signature = key.sign(canonical_vote_envelope_bytes(unsigned)).hex()
-    return VoteEnvelope(
-        protocol_version,
-        unsigned.voter_id,
-        derived,
-        task_id,
-        assignment_id,
-        producer_id,
-        artifact_id,
-        content_hash,
-        constitutional_hash,
-        unsigned.assigned_peers_hash,
-        unsigned.assigned_peer_count,
-        unsigned.quorum,
-        unsigned.evidence_mode,
-        decision,
-        reason,
-        nonce,
-        issued_at,
-        signature,
-        assignment_digest,
+    return _sign_vote_envelope_prehashed(
+        key,
+        voter_id=voter_id,
+        task_id=task_id,
+        assignment_id=assignment_id,
+        producer_id=producer_id,
+        artifact_id=artifact_id,
+        content_hash=content_hash,
+        constitutional_hash=constitutional_hash,
+        decision=decision,
+        reason=reason,
+        nonce=nonce,
+        issued_at=issued_at,
+        assigned_peers_hash=_assigned_peers_hash_from_canonical(roster),
+        assigned_peer_count=len(roster),
+        quorum=quorum,
+        evidence_mode=evidence_mode,
+        assignment_digest=assignment_digest,
+        key_id=derived,
+        protocol_version=protocol_version,
+        _derived_key_id=derived,
     )
 
 
@@ -869,6 +1379,49 @@ def verify_vote_envelope(
     )[0]
 
 
+def _verify_vote_envelope_validated(
+    item: VoteEnvelope,
+    registry: VoteSignerRegistryView,
+    *,
+    task_id: str,
+    assignment_id: str,
+    producer_id: str,
+    artifact_id: str,
+    content_hash: str,
+    constitutional_hash: str,
+    required_role: str,
+    replay_guard: Any | None = None,
+    expected_assignment_digest: str | None = None,
+) -> tuple[VoteEnvelope, Ed25519PublicKey]:
+    key = _authorized_public(
+        registry, registry.authorize(item.voter_id, item.key_id, role=required_role)
+    )
+    if item.task_id != task_id:
+        raise ValueError("vote envelope task_id binding does not match")
+    if item.assignment_id != assignment_id:
+        raise ValueError("vote envelope assignment_id binding does not match")
+    if item.producer_id != producer_id:
+        raise ValueError("vote envelope producer_id binding does not match")
+    if item.artifact_id != artifact_id:
+        raise ValueError("vote envelope artifact_id binding does not match")
+    if item.content_hash != content_hash:
+        raise ValueError("vote envelope content_hash binding does not match")
+    if item.constitutional_hash != constitutional_hash:
+        raise ValueError("vote envelope constitutional_hash binding does not match")
+    if expected_assignment_digest is not None and item.assignment_digest != expected_assignment_digest:
+        raise ValueError("vote envelope assignment digest does not match")
+    try:
+        key.verify(
+            bytes.fromhex(item.signature),
+            _canonical_vote_envelope_bytes_unchecked(item),
+        )
+    except (InvalidSignature, ValueError) as exc:
+        raise ValueError("vote envelope signature is invalid") from exc
+    if replay_guard is not None:
+        replay_guard.admit(item.voter_id, item.nonce, item.issued_at)
+    return item, key
+
+
 def _verify_vote_envelope(
     envelope: VoteEnvelope | Mapping[str, object],
     registry: VoteSignerRegistryView,
@@ -889,26 +1442,19 @@ def _verify_vote_envelope(
         if isinstance(envelope, Mapping)
         else _validate(envelope)
     )
-    key = _public(registry.authorize(item.voter_id, item.key_id, role=required_role))
-    for name, expected in {
-        "task_id": task_id,
-        "assignment_id": assignment_id,
-        "producer_id": producer_id,
-        "artifact_id": artifact_id,
-        "content_hash": content_hash,
-        "constitutional_hash": constitutional_hash,
-    }.items():
-        if getattr(item, name) != expected:
-            raise ValueError(f"vote envelope {name} binding does not match")
-    if expected_assignment_digest is not None and item.assignment_digest != expected_assignment_digest:
-        raise ValueError("vote envelope assignment digest does not match")
-    try:
-        key.verify(bytes.fromhex(item.signature), canonical_vote_envelope_bytes(item))
-    except (InvalidSignature, ValueError) as exc:
-        raise ValueError("vote envelope signature is invalid") from exc
-    if replay_guard is not None:
-        replay_guard.admit(item.voter_id, item.nonce, item.issued_at)
-    return item, key
+    return _verify_vote_envelope_validated(
+        item,
+        registry,
+        task_id=task_id,
+        assignment_id=assignment_id,
+        producer_id=producer_id,
+        artifact_id=artifact_id,
+        content_hash=content_hash,
+        constitutional_hash=constitutional_hash,
+        required_role=required_role,
+        replay_guard=replay_guard,
+        expected_assignment_digest=expected_assignment_digest,
+    )
 
 
 def verify_vote_envelopes(
@@ -951,8 +1497,8 @@ def verify_vote_envelopes(
     )
 
 
-def _verify_vote_envelopes(
-    envelopes: Sequence[VoteEnvelope | Mapping[str, object]],
+def _verify_vote_envelopes_decoded(
+    decoded: tuple[VoteEnvelope, ...],
     registry: VoteSignerRegistryView,
     *,
     task_id: str,
@@ -966,10 +1512,6 @@ def _verify_vote_envelopes(
     expected_quorum: int | None,
     require_independent: bool,
 ) -> tuple[tuple[VoteEnvelope, Ed25519PublicKey], ...]:
-    decoded = tuple(
-        vote_envelope_from_dict(item) if isinstance(item, Mapping) else _validate(item)
-        for item in envelopes
-    )
     if len({item.voter_id for item in decoded}) != len(decoded):
         raise ValueError("vote envelopes must contain distinct voter identities")
     if len({item.key_id for item in decoded}) != len(decoded):
@@ -990,12 +1532,12 @@ def _verify_vote_envelopes(
     assigned_hash, assigned_count, quorum, evidence_mode = next(iter(electorate))
     if len(decoded) != assigned_count:
         raise ValueError("vote envelopes do not contain the complete assigned electorate")
-    actual_peers = tuple(item.voter_id for item in decoded)
-    if canonical_assigned_peers_hash(actual_peers) != assigned_hash:
+    actual_peers = tuple(sorted(item.voter_id for item in decoded))
+    if _assigned_peers_hash_from_canonical(actual_peers) != assigned_hash:
         raise ValueError("vote envelope voter set does not match assigned_peers_hash")
     if expected_assigned_peers is not None:
         expected = _canonical_assigned_peers(expected_assigned_peers)
-        if len(expected) != assigned_count or canonical_assigned_peers_hash(expected) != assigned_hash:
+        if len(expected) != assigned_count or _assigned_peers_hash_from_canonical(expected) != assigned_hash:
             raise ValueError("vote envelope assigned electorate does not match expected peers")
     if expected_quorum is not None and quorum != expected_quorum:
         raise ValueError("vote envelope quorum does not match expected quorum")
@@ -1005,7 +1547,7 @@ def _verify_vote_envelopes(
     if any(item.voter_id == producer_identity for item in decoded):
         raise ValueError("producer identity cannot submit a validation vote")
     return tuple(
-        _verify_vote_envelope(
+        _verify_vote_envelope_validated(
             e,
             registry,
             task_id=task_id,
@@ -1017,6 +1559,41 @@ def _verify_vote_envelopes(
             required_role=required_role,
         )
         for e in decoded
+    )
+
+
+def _verify_vote_envelopes(
+    envelopes: Sequence[VoteEnvelope | Mapping[str, object]],
+    registry: VoteSignerRegistryView,
+    *,
+    task_id: str,
+    assignment_id: str,
+    producer_id: str,
+    artifact_id: str,
+    content_hash: str,
+    constitutional_hash: str,
+    required_role: str,
+    expected_assigned_peers: Sequence[str] | None,
+    expected_quorum: int | None,
+    require_independent: bool,
+) -> tuple[tuple[VoteEnvelope, Ed25519PublicKey], ...]:
+    decoded = tuple(
+        vote_envelope_from_dict(item) if isinstance(item, Mapping) else _validate(item)
+        for item in envelopes
+    )
+    return _verify_vote_envelopes_decoded(
+        decoded,
+        registry,
+        task_id=task_id,
+        assignment_id=assignment_id,
+        producer_id=producer_id,
+        artifact_id=artifact_id,
+        content_hash=content_hash,
+        constitutional_hash=constitutional_hash,
+        required_role=required_role,
+        expected_assigned_peers=expected_assigned_peers,
+        expected_quorum=expected_quorum,
+        require_independent=require_independent,
     )
 
 
@@ -1064,14 +1641,14 @@ def verify_assignment_vote_envelopes(
     decoded = tuple(vote_envelope_from_dict(item) if isinstance(item, Mapping) else _validate(item) for item in envelopes)
     if any(item.protocol_version != 3 for item in decoded):
         raise ValueError("proof-grade vote evidence requires protocol version 3")
-    digest = signed_assignment_digest(assignment)
+    digest = _signed_assignment_digest_unchecked(assignment)
     if any(item.assignment_digest != digest for item in decoded):
         raise ValueError("vote envelope assignment digest does not match")
     if expected_assigned_peers is not None and _canonical_assigned_peers(expected_assigned_peers) != assignment.assigned_peers:
         raise ValueError("signed assignment electorate does not match expected peers")
     if expected_quorum is not None and expected_quorum != assignment.quorum:
         raise ValueError("signed assignment quorum does not match expected quorum")
-    verified = _verify_vote_envelopes(
+    verified = _verify_vote_envelopes_decoded(
         decoded, registry, task_id=task_id, assignment_id=assignment_id,
         producer_id=producer_id, artifact_id=artifact_id, content_hash=content_hash,
         constitutional_hash=constitutional_hash, required_role=required_role,
@@ -1089,13 +1666,19 @@ def verify_assignment_vote_envelopes(
     return tuple(item for item, _key in verified)
 
 
+def _vote_envelope_hash_unchecked(item: VoteEnvelope) -> str:
+    return hashlib.sha256(
+        _canonical_vote_envelope_bytes_unchecked(item, include_signature=True)
+    ).hexdigest()
+
+
 def vote_envelope_hash(envelope: VoteEnvelope | Mapping[str, object]) -> str:
     item = (
-        vote_envelope_from_dict(envelope) if isinstance(envelope, Mapping) else envelope
+        vote_envelope_from_dict(envelope)
+        if isinstance(envelope, Mapping)
+        else _validate(envelope)
     )
-    return hashlib.sha256(
-        canonical_vote_envelope_bytes(item, include_signature=True)
-    ).hexdigest()
+    return _vote_envelope_hash_unchecked(item)
 
 
 def compute_vote_envelope_root(
@@ -1122,7 +1705,7 @@ def compute_vote_envelope_root(
         content_hash=content_hash,
         constitutional_hash=constitutional_hash,
         accepted=accepted,
-        envelope_hashes=tuple(vote_envelope_hash(e) for e in items),
+        envelope_hashes=tuple(_vote_envelope_hash_unchecked(e) for e in items),
     )
 
 
@@ -1148,8 +1731,7 @@ def compute_vote_envelope_root_from_hashes(
         "task_id": task_id,
     }
     return hashlib.sha256(
-        _ROOT_DOMAIN
-        + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        _ROOT_DOMAIN + _ROOT_JSON_ENCODER.encode(payload).encode()
     ).hexdigest()
 
 
